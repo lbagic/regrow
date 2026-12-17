@@ -2,7 +2,7 @@
 
 # What regrow scans
 
-regrow's catalog holds 87 rules: 44 safe, 30 caution and 13 surface-only. 48 of them are beta, and a scan includes them only with `--beta-rules`. Every entry below is written from the rule's file in [`rules/`](../rules), the catalog `regrow rules --beta-rules` lists. Paths are the macOS ones; the rules also carry Linux paths, for a Linux build that has not shipped. [SCAN.md](SCAN.md) says what a scan reads, which programs it runs, and what regrow writes.
+regrow's catalog holds 88 rules: 44 safe, 30 caution and 14 surface-only. 49 of them are beta, and a scan includes them only with `--beta-rules`. Every entry below is written from the rule's file in [`rules/`](../rules), the catalog `regrow rules --beta-rules` lists. Paths are the macOS ones; the rules also carry Linux paths, for a Linux build that has not shipped. [SCAN.md](SCAN.md) says what a scan reads, which programs it runs, and what regrow writes.
 
 How to read an entry:
 
@@ -155,15 +155,16 @@ Package caches, build caches and build output of developer tools, and what codin
 
 | Rule | Risk | Removed by |
 |---|---|---|
-| [Agent session scratch (ended sessions)](#agent-scratch) | caution | Trash |
-| [Agent session scratch (kept)](#agent-scratch-kept) | surface-only | never |
+| [Agent session scratch (ended sessions)](#agent-scratch) | caution, beta | Trash |
+| [Agent session scratch (kept)](#agent-scratch-kept) | surface-only, beta | never |
 | [Homebrew cache + old versions](#brew-cache) | safe | `brew cleanup -s --prune=all` |
 | [Build output in idle projects](#build-output) | caution, beta | Trash |
 | [bun's package cache](#bun-cache) | safe, beta | Trash |
 | [Chroma's embedding model](#chroma-cache) | safe, beta | Trash |
 | [Claude Code logs + caches](#claude-code-cache) | safe | Trash |
 | [Expo's downloads](#expo-caches) | safe, beta | Trash |
-| [Finished git worktrees](#git-worktrees) | caution, beta | `git -C {path} worktree remove {path}` |
+| [Finished git worktrees](#git-worktrees) | caution | `/bin/sh -c 'f=$(mktemp) \|\| exit; g=$(git -C "$1" config --path --get core.excludesFile) \|\| g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; case $g in /*) ;; *) g="$1/$g";; esac; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" \|\| { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s' sh {path}` |
+| [Forgotten git worktrees](#git-worktrees-forgotten) | surface-only | never |
 | [Go build cache](#go-build-cache) | safe | `go clean -cache` |
 | [Go module cache](#go-mod-cache) | caution | `go clean -modcache` |
 | [gopls's cache](#gopls-cache) | safe, beta | Trash |
@@ -183,26 +184,24 @@ Package caches, build caches and build output of developer tools, and what codin
 
 ### agent-scratch
 
-**Agent session scratch (ended sessions)** · caution · [`rules/agent-scratch.yaml`](../rules/agent-scratch.yaml)
+**Agent session scratch (ended sessions)** · caution · beta · [`rules/agent-scratch.yaml`](../rules/agent-scratch.yaml)
 
-- **Looks at:** Claude Code's session scratch folders, `/private/tmp/claude-<uid>/s/<number>/`, and its session folders `/private/tmp/claude-<uid>/<project>/<session-id>/` (task output, and the scratch of older releases). A numbered folder belongs to the sessions whose transcripts name it as their scratch. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`), the working folders of your processes (`lsof`) and its transcripts (`~/.claude*/projects/`).
+- **Looks at:** Claude Code's session scratch folders, `/private/tmp/claude-<uid>/<project>/<session-id>/`. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`) and its transcripts (`~/.claude*/projects/`).
 - **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow judges the session again, and leaves the folder in place if the session is kept now or regrow cannot tell.
 - **Keeps:**
   - A session a running `claude` process is registered for, or was started with (`--resume`, `-r`, `--session-id`).
-  - A session whose scratch holds the working folder of any of your running processes (`lsof`), or the program of a running process started by its full path.
+  - A session whose scratch holds the working folder of a running, registered `claude` session, or the program of a running process started by its full path (another process working in the scratch, a dev server say, does not keep it).
   - A session whose transcript or scratch changed in the last 24 hours, or since an unregistered `claude` process that a session started began running.
   - A session whose scratch holds a git worktree, or a repository with a worktree elsewhere.
-  - A numbered folder no transcript names, and every numbered folder when a transcript written since the oldest of them could not be read.
   - A session whose transcript or scratch could not be read in full, and every session when a project folder under the scratch root cannot be read.
-  - Everything, when regrow cannot tell which sessions are running (`ps`, `lsof` or a registry it cannot read): the rule then shows an error and offers nothing.
+  - Everything, when regrow cannot tell which sessions are running (`ps` or a registry it cannot read): the rule then shows an error and offers nothing.
   - Kept sessions are listed, with the reason, under `agent-scratch-kept`.
-- **Comes back:** Not regenerated — scratch is what an agent wrote while it worked; new sessions start with an empty one. A reboot empties it anyway. Cost: an ended session's intermediate files; nothing for new sessions.
-- **Prune:** `regrow prune agent-scratch --yes` deletes the scratch of every session this rule offers, those that ended and went unchanged for 24h, directly, since a move to the Trash frees nothing on the same disk. Autotrim, once you turn it on, does the same while free space is low, oldest session first, and stops when free space is back at its target. Each folder is judged again right before it goes. No Trash and no undo.
+- **Comes back:** Not regenerated — scratch is what an agent wrote while it worked; new sessions start with an empty one. Cost: an ended session's intermediate files; nothing for new sessions.
 - **Note:** Resuming an ended session finds its scratchpad gone. Live sessions, and sessions holding a git worktree, are listed under "Agent session scratch (kept)".
 
 ### agent-scratch-kept
 
-**Agent session scratch (kept)** · surface-only · [`rules/agent-scratch-kept.yaml`](../rules/agent-scratch-kept.yaml)
+**Agent session scratch (kept)** · surface-only · beta · [`rules/agent-scratch-kept.yaml`](../rules/agent-scratch-kept.yaml)
 
 - **Looks at:** the sessions `agent-scratch` reads, in the same pass; each row says why it is kept.
 - **Removed by:** never: surface-only.
@@ -238,7 +237,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **bun's package cache** · safe · beta · [`rules/bun-cache.yaml`](../rules/bun-cache.yaml)
 
 - **Looks at:** `~/.bun/install/cache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while `bun` or `bun.exe` runs; while it runs the rule shows nothing.
   - Everything when your running processes cannot be listed (`lsof`, `ps`): the rule shows an error.
@@ -249,7 +248,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **Chroma's embedding model** · safe · beta · [`rules/chroma-cache.yaml`](../rules/chroma-cache.yaml)
 
 - **Looks at:** `~/.cache/chroma`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - An item one of your running processes works in, names on its command line, or executes or maps a file from, the item spelled as the rule spells it or as links resolve it.
   - An item whose path `lsof` and `ps` would print escaped, or whose real path cannot be read.
@@ -271,7 +270,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **Expo's downloads** · safe · beta · [`rules/expo-caches.yaml`](../rules/expo-caches.yaml)
 
 - **Looks at:** `~/.expo/expo-go`, `~/.expo/android-apk-cache`, `~/.expo/ios-simulator-app-cache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - An item one of your running processes works in, names on its command line, or executes or maps a file from, the item spelled as the rule spells it or as links resolve it.
   - An item whose path `lsof` and `ps` would print escaped, or whose real path cannot be read.
@@ -280,19 +279,32 @@ Package caches, build caches and build output of developer tools, and what codin
 
 ### git-worktrees
 
-**Finished git worktrees** · caution · beta · [`rules/git-worktrees.yaml`](../rules/git-worktrees.yaml)
+**Finished git worktrees** · caution · [`rules/git-worktrees.yaml`](../rules/git-worktrees.yaml)
 
-- **Looks at:** nothing when the first git on `PATH` is macOS's `/usr/bin/git` and the developer tools `xcode-select` points at, Xcode or the Command Line Tools, are not installed (it would ask to install them); otherwise git repositories (a folder holding `.git`) up to 6 levels below `~/workspace`, `~/dev`, `~/projects`, `~/src`, `~/code` and `/tmp/claude-<uid>`, and their linked worktrees as git describes them (`worktree list`, `for-each-ref`, `rev-list`, `status --ignored`, `ls-files`, all with `--no-optional-locks`), with each worktree's file times.
-- **Removed by:** `git -C {path} worktree remove {path}`, once per item; `{path}` is the item's path. It deletes for good: `regrow undo` cannot bring it back. Right before each removal, regrow checks the worktree again, and leaves it in place if it is no longer clean or its HEAD is detached at a commit no branch holds. git itself refuses a worktree with modified or untracked files.
+- **Looks at:** nothing when the first git on `PATH` is macOS's `/usr/bin/git` and the developer tools `xcode-select` points at, Xcode or the Command Line Tools, are not installed (it would ask to install them); otherwise git repositories (a folder holding `.git`) up to 6 levels below `~/workspace`, `~/dev`, `~/projects`, `~/src`, `~/code` and `/tmp/claude-<uid>`, and their linked worktrees as git describes them (`worktree list`, `for-each-ref`, `rev-list`, `status --ignored`, `ls-files`, all with `--no-optional-locks`), with each worktree's file times; for a branch merged by neither ancestry nor a gone upstream, idle and clean, in a repository whose `origin` is on github.com, `gh pr list --state merged` for the branch.
+- **Removed by:** `/bin/sh -c 'f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; case $g in /*) ;; *) g="$1/$g";; esac; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s' sh {path}`, once per item; `{path}` is the item's path. It deletes for good: `regrow undo` cannot bring it back. Right before each removal, regrow checks the worktree again, and leaves it in place if it is no longer clean or its HEAD is detached at a commit no branch holds. git itself refuses a worktree with modified or untracked files, Finder's `.DS_Store` files aside.
 - **Keeps:**
   - The main worktree, and a worktree with `main`, `master` or the default branch checked out.
-  - A worktree whose commits are in none of `main`, `master`, `origin/main`, `origin/master` and the remote's default branch, unless its branch's upstream is gone.
+  - A worktree whose commits are in none of `main`, `master`, `origin/main`, `origin/master` and the remote's default branch, unless its branch's upstream is gone or GitHub has a pull request from its branch (or the branch of origin it tracks, when that is no base) merged into one of them whose head commit is the worktree's HEAD; with `gh` missing or failing, or `origin` not on github.com, no pull request counts.
   - A worktree changed in the last 7 days: any file or folder, or git moving its HEAD.
-  - A worktree where `git status --ignored` shows anything but whole ignored build folders (`node_modules`, `target`, `dist`, `.venv` and the like), so an ignored `.env` keeps it; and one with a tracked file flagged assume-unchanged or skip-worktree.
+  - A worktree where `git status --ignored` shows anything but whole ignored build folders (`node_modules`, `target`, `dist`, `.venv` and the like) and `.DS_Store` files, so an ignored `.env` or any other untracked file keeps it; and one with a tracked file flagged assume-unchanged or skip-worktree.
   - A locked or prunable worktree, one in the middle of a rebase, merge, cherry-pick, revert or bisect, and one that has or had a submodule.
   - Every worktree of a repository with no `origin/HEAD`, `main` or `master` to compare against.
 - **Comes back:** git worktree add &lt;path&gt; &lt;branch&gt; checks the branch out again; installs and builds recreate the build output. Cost: seconds for the checkout; minutes to reinstall and rebuild.
-- **Note:** Removes the whole worktree folder with its ignored build output (node_modules, target, .next, dist, …); the plan names any other rule's items inside it. The branch and its commits stay in the repository. git refuses a worktree with modified or untracked files, and the recheck right before the removal refuses one that gained any other unclean file, or a commit on a detached HEAD, since the scan.
+- **Note:** Removes the whole worktree folder with its ignored build output (node_modules, target, .next, dist, …) and Finder's .DS_Store files; the plan names any other rule's items inside it. The branch and its commits stay in the repository. git refuses a worktree with modified or untracked files, and the recheck right before the removal refuses one that gained any other unclean file, or a commit on a detached HEAD, since the scan. Worktrees with unmerged work that nothing touched for 30 days are listed under "Forgotten git worktrees".
+
+### git-worktrees-forgotten
+
+**Forgotten git worktrees** · surface-only · [`rules/git-worktrees-forgotten.yaml`](../rules/git-worktrees-forgotten.yaml)
+
+- **Looks at:** the worktrees `git-worktrees` reads, in the same pass.
+- **Removed by:** never: surface-only.
+- **Keeps:**
+  - A worktree changed in the last 30 days: any file or folder, or git moving its HEAD.
+  - A worktree `git-worktrees` offers, and one with nothing unmerged: its commits merged and nothing changed (one with a submodule, say).
+  - The main worktree, one with a base branch checked out, and a locked, prunable or unborn one.
+- **Comes back:** n/a — regrow never deletes these; finish or drop the work, then remove the worktree. Cost: n/a.
+- **Note:** Each row names the repository, the branch, the date of its last commit and what is unmerged. Merge or delete the work yourself, then `git worktree remove <path>`; a finished worktree moves to "Finished git worktrees".
 
 ### go-build-cache
 
@@ -317,7 +329,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **gopls's cache** · safe · beta · [`rules/gopls-cache.yaml`](../rules/gopls-cache.yaml)
 
 - **Looks at:** `~/Library/Caches/gopls`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while `gopls` runs; while it runs the rule shows nothing.
   - Everything when your running processes cannot be listed (`lsof`, `ps`): the rule shows an error.
@@ -328,9 +340,14 @@ Package caches, build caches and build output of developer tools, and what codin
 **node_modules in project trees** · caution · [`rules/node-modules-dirs.yaml`](../rules/node-modules-dirs.yaml)
 
 - **Looks at:** folders named `node_modules`, up to 10 levels below `~/workspace`, `~/dev`, `~/projects`, `~/src` and `~/code`, those that exist; the walk does not enter `.Trash`, `.git` or `Library` folders, or a folder it matched.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Keeps:**
+  - An item whose project one of your running processes works in or names on its command line; the project is the nearest folder above the item that holds `.git`, no higher than the root it was found under, or else the folder that holds the item.
+  - An item whose project changed in the last 24h: a file outside `node_modules` and `.git`, a `node_modules` folder's own time (an install), or git moving the project's HEAD.
+  - An item whose project cannot be read in full, or whose project's path `lsof` and `ps` would print escaped.
+  - Everything when your running processes cannot be listed (`lsof`, `ps`): the rule shows an error.
 - **Comes back:** npm/yarn/pnpm install recreates it from the project lockfile. Cost: minutes per project; network.
-- **Note:** Pick projects you are not actively working in — reinstall is a command away but takes minutes each.
+- **Note:** Pick projects you are not actively working in — reinstall is a command away but takes minutes each. A project a running process works in, or that changed in the last 24 hours, keeps its node_modules out of the list.
 
 ### npm-cache
 
@@ -383,7 +400,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **Prisma's downloaded engines** · safe · beta · [`rules/prisma-engines.yaml`](../rules/prisma-engines.yaml)
 
 - **Looks at:** `~/.cache/prisma`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - An item one of your running processes works in, names on its command line, or executes or maps a file from, the item spelled as the rule spells it or as links resolve it.
   - An item whose path `lsof` and `ps` would print escaped, or whose real path cannot be read.
@@ -395,7 +412,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **Puppeteer's browsers** · caution · beta · [`rules/puppeteer-browsers.yaml`](../rules/puppeteer-browsers.yaml)
 
 - **Looks at:** `~/.cache/puppeteer`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - An item one of your running processes works in, names on its command line, or executes or maps a file from, the item spelled as the rule spells it or as links resolve it.
   - An item whose path `lsof` and `ps` would print escaped, or whose real path cannot be read.
@@ -416,7 +433,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **SDKMAN's downloads** · safe · beta · [`rules/sdkman-downloads.yaml`](../rules/sdkman-downloads.yaml)
 
 - **Looks at:** `~/.sdkman/tmp/*.zip`, `~/.sdkman/tmp/*.headers.tmp`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - An item one of your running processes works in, names on its command line, or executes or maps a file from, the item spelled as the rule spells it or as links resolve it.
   - An item whose path `lsof` and `ps` would print escaped, or whose real path cannot be read.
@@ -436,7 +453,7 @@ Package caches, build caches and build output of developer tools, and what codin
 **Yarn's global package cache (Yarn 2 and later)** · caution · beta · [`rules/yarn-berry-cache.yaml`](../rules/yarn-berry-cache.yaml)
 
 - **Looks at:** `~/.yarn/berry/cache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - An item one of your running processes works in, names on its command line, or executes or maps a file from, the item spelled as the rule spells it or as links resolve it.
   - An item whose path `lsof` and `ps` would print escaped, or whose real path cannot be read.
@@ -473,7 +490,7 @@ Caches apps fill as they run, each kept while its app runs.
 **Arc's cache** · safe · beta · [`rules/arc-cache.yaml`](../rules/arc-cache.yaml)
 
 - **Looks at:** `~/Library/Caches/Arc`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `company.thebrowser.Browser` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.
@@ -485,7 +502,7 @@ Caches apps fill as they run, each kept while its app runs.
 **Battle.net's caches** · safe · beta · [`rules/battlenet-caches.yaml`](../rules/battlenet-caches.yaml)
 
 - **Looks at:** `~/Library/Application Support/Battle.net/BrowserCaches/*/Cache`, `~/Library/Application Support/Battle.net/BrowserCaches/*/Code Cache`, `~/Library/Application Support/Battle.net/BrowserCaches/*/GPUCache`, `~/Library/Application Support/Battle.net/BrowserCaches/*/DawnCache`, `~/Library/Application Support/Battle.net/Cache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `net.battle.app` or `net.battle.app.helper` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.
@@ -497,7 +514,7 @@ Caches apps fill as they run, each kept while its app runs.
 **Chrome's cache** · safe · beta · [`rules/chrome-cache.yaml`](../rules/chrome-cache.yaml)
 
 - **Looks at:** `~/Library/Caches/Google/Chrome`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `com.google.Chrome` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.
@@ -509,7 +526,7 @@ Caches apps fill as they run, each kept while its app runs.
 **CurseForge's caches and update downloads** · safe · beta · [`rules/curseforge-caches.yaml`](../rules/curseforge-caches.yaml)
 
 - **Looks at:** `~/Library/Caches/curseforge-updater`, `~/Library/Application Support/CurseForge/Cache`, `~/Library/Application Support/CurseForge/Code Cache`, `~/Library/Application Support/CurseForge/GPUCache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `com.overwolf.curseforge` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.
@@ -521,7 +538,7 @@ Caches apps fill as they run, each kept while its app runs.
 **Discord's caches** · safe · beta · [`rules/discord-caches.yaml`](../rules/discord-caches.yaml)
 
 - **Looks at:** `~/Library/Application Support/discord/Cache`, `~/Library/Application Support/discord/Code Cache`, `~/Library/Application Support/discord/GPUCache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `com.hnc.Discord` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.
@@ -533,7 +550,7 @@ Caches apps fill as they run, each kept while its app runs.
 **Google Updater's downloaded updates** · safe · beta · [`rules/google-updater-cache.yaml`](../rules/google-updater-cache.yaml)
 
 - **Looks at:** `~/Library/Application Support/Google/GoogleUpdater/crx_cache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `com.google.GoogleUpdater` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.
@@ -545,7 +562,7 @@ Caches apps fill as they run, each kept while its app runs.
 **Slack's caches** · safe · beta · [`rules/slack-caches.yaml`](../rules/slack-caches.yaml)
 
 - **Looks at:** `~/Library/Application Support/Slack/Cache`, `~/Library/Application Support/Slack/Code Cache`, `~/Library/Application Support/Slack/GPUCache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - `Service Worker`: it can hold Slack's offline data.
   - Everything while the app `com.tinyspeck.slackmacgap` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
@@ -558,7 +575,7 @@ Caches apps fill as they run, each kept while its app runs.
 **Steam's app cache** · safe · beta · [`rules/steam-appcache.yaml`](../rules/steam-appcache.yaml)
 
 - **Looks at:** `~/Library/Application Support/Steam/appcache`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `com.valvesoftware.steam` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.
@@ -570,7 +587,7 @@ Caches apps fill as they run, each kept while its app runs.
 **VS Code's caches** · safe · beta · [`rules/vscode-caches.yaml`](../rules/vscode-caches.yaml)
 
 - **Looks at:** `~/Library/Application Support/Code/Cache`, `~/Library/Application Support/Code/CachedData`, `~/Library/Application Support/Code/Code Cache`, `~/Library/Application Support/Code/GPUCache`, `~/Library/Application Support/Code/CachedExtensionVSIXs`.
-- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
+- **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.
 - **Keeps:**
   - Everything while the app `com.microsoft.VSCode` runs, by its bundle identifier, a helper or an app inside its bundle included; while it runs the rule shows nothing.
   - Everything when a running app's `Info.plist` cannot be read: the rule shows an error.

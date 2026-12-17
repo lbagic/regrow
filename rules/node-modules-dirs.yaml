@@ -14,7 +14,13 @@ discover:
     - ~/code
   name: node_modules
   max_depth: 10
-note: Pick projects you are not actively working in — reinstall is a command away but takes minutes each.
+# A project in use keeps its node_modules: a dev server or a test run
+# working in it, or a change in the last day (the owner's floor,
+# 2026-12-17). Judged again right before each Trash move.
+unless_running:
+  project_idle: 24h
+pre_action: running-recheck
+note: Pick projects you are not actively working in — reinstall is a command away but takes minutes each. A project a running process works in, or that changed in the last 24 hours, keeps its node_modules out of the list.
 regen:
   story: npm/yarn/pnpm install recreates it from the project lockfile.
   cost: minutes per project; network

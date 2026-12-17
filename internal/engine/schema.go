@@ -334,13 +334,18 @@ type Rule struct {
 // UnlessRunning names what keeps a rule's items while it runs, as a
 // process of the owner's: an app, by bundle identifier, whose bundle a
 // process executes or maps a file from; a program, by the file name of
-// what a process executes or maps; and, with Inside, a process that
-// works in an item, names it on its command line, or executes or maps
-// a file from it, which keeps that item alone.
+// what a process executes or maps; with Inside, a process that works
+// in an item, names it on its command line, or executes or maps a file
+// from it, which keeps that item alone; and with ProjectIdle, an
+// item's project in use: a process works in it or names it, or
+// anything in it changed within ProjectIdle. An item's project is the
+// nearest folder above it that holds a .git entry, no higher than the
+// discover root it was found under, or else the folder that holds it.
 type UnlessRunning struct {
-	Apps     []string `yaml:"apps"`
-	Commands []string `yaml:"commands"`
-	Inside   bool     `yaml:"inside"`
+	Apps        []string `yaml:"apps"`
+	Commands    []string `yaml:"commands"`
+	Inside      bool     `yaml:"inside"`
+	ProjectIdle Duration `yaml:"project_idle"`
 }
 
 // PerItemActionable reports whether individual items of this rule can
@@ -538,8 +543,14 @@ func (r Rule) Validate() error {
 		errs = append(errs, "keeps must not contain empty lines")
 	}
 	if u := r.UnlessRunning; u != nil {
-		if len(u.Apps) == 0 && len(u.Commands) == 0 && !u.Inside {
-			errs = append(errs, "unless_running names no app, command or inside")
+		if len(u.Apps) == 0 && len(u.Commands) == 0 && !u.Inside && u.ProjectIdle == 0 {
+			errs = append(errs, "unless_running names no app, command, inside or project_idle")
+		}
+		if u.ProjectIdle < 0 {
+			errs = append(errs, "unless_running project_idle must not be negative")
+		}
+		if u.ProjectIdle != 0 && r.Discover == nil {
+			errs = append(errs, "unless_running project_idle needs discover: its roots bound the search for an item's project")
 		}
 		if slices.Contains(u.Apps, "") || slices.Contains(u.Commands, "") {
 			errs = append(errs, "unless_running must not contain empty names")

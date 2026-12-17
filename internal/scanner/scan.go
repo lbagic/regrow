@@ -132,7 +132,7 @@ func (s *Scanner) scanRule(ctx context.Context, r engine.Rule, running *runningO
 		}
 	}
 
-	if items, err := guard(ctx, r, f.Items, running); err != nil {
+	if items, err := guard(ctx, s.Host, r, f.Items, running); err != nil {
 		f.Items, f.Err = nil, joinErr(f.Err, err)
 	} else {
 		f.Items = items

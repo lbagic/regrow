@@ -23,7 +23,6 @@ func DefaultQueries(host engine.Host) map[string]ToolQuery {
 		"apfs-purgeable":             queryAPFSPurgeable,
 		"build-output":               queryBuildOutput,
 		"downloaded-installers":      queryDownloadedInstallers,
-		"git-worktrees":              queryGitWorktrees,
 		"hf-hub":                     queryHFHub,
 		"macos-install-data":         macOSInstallDataQuery(host),
 		"npx-cache":                  queryNpxCache,
@@ -36,6 +35,9 @@ func DefaultQueries(host engine.Host) map[string]ToolQuery {
 	sessions := &agentSessions{}
 	queries["agent-scratch"] = sessions.Ended
 	queries["agent-scratch-kept"] = sessions.Kept
+	worktrees := &gitWorktrees{}
+	queries["git-worktrees"] = worktrees.Offered
+	queries["git-worktrees-forgotten"] = worktrees.Forgotten
 	leftovers := &appLeftovers{}
 	queries["app-leftovers"] = leftovers.Offered
 	queries["app-leftovers-kept"] = leftovers.Kept
