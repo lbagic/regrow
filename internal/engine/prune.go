@@ -276,13 +276,17 @@ func PrunePlan(ctx context.Context, host Host, r Rule, req PruneRequest) (Plan, 
 	}}}, survey, nil
 }
 
-// scratchScript makes the folder's own directories writable, then
-// deletes it: rm cannot empty a read-only directory, such as a Go module
-// cache's, and the half-deleted folder would read as changed and be
-// kept a day, then fail again. -P follows no symlink, the folder itself
-// included, and rm removes a symlink without following it. A chmod that
-// fails (a file of another user's) leaves rm to say what stayed.
-const scratchScript = `/bin/chmod -R -P u+w "$1"; exec /bin/rm -rf -- "$1"`
+// scratchScript opens the folder's own directories to its owner, then
+// deletes it: rm cannot empty a directory it may not write or read, such
+// as a Go module cache's, and the half-deleted folder would read as
+// changed and be kept a day, then fail again. Only directories change
+// mode: a file can be a hard link of one outside (a local git clone's
+// objects), and rm -f removes a read-only file as it is. find follows
+// no symlink, the folder itself included, and runs chmod on each
+// directory as it reaches it, before it reads inside; rm removes a
+// symlink without following it. A chmod that fails (a directory of
+// another user's) leaves rm to say what stayed.
+const scratchScript = `/usr/bin/find "$1" -type d ! -perm -0700 -exec /bin/chmod u+rwx {} \; ; exec /bin/rm -rf -- "$1"`
 
 // ScratchCommand deletes one session's scratch folder; the path is $1,
 // never part of the script.

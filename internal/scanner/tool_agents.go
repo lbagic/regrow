@@ -409,6 +409,18 @@ func (a *agentSessions) recheck(ctx context.Context, path string) error {
 	case reason != "":
 		return fmt.Errorf("session %s is kept now: %s", name, reason)
 	}
+	// The walk above can take seconds; a session resumed meanwhile has
+	// registered, or works in the folder, before it writes anything.
+	live, err = a.live(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot tell whether session %s is running: %w", name, err)
+	}
+	switch {
+	case slices.ContainsFunc(s.refs, func(r sessionRef) bool { return live.sessions[r.id] }):
+		return fmt.Errorf("session %s is kept now: running", name)
+	case live.inside(path):
+		return fmt.Errorf("session %s is kept now: a running process works inside it", name)
+	}
 	return nil
 }
 

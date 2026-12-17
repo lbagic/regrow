@@ -463,3 +463,29 @@ func TestClaudeLivenessCountsEveryWorkingFolder(t *testing.T) {
 		t.Error("a failed working-folder listing must leave every session kept")
 	}
 }
+
+// A session resumed while the recheck walks its folder has registered
+// before it writes anything; the recheck reads the processes again
+// after its walk.
+func TestRecheckSeesAResumeDuringItsWalk(t *testing.T) {
+	now := time.Now()
+	_, real, _, config := numberedFixture(t, now)
+	reads := 0
+	base := numberedLive(real, config)
+	a := &agentSessions{
+		Live: func(ctx context.Context) (liveness, error) {
+			reads++
+			live, err := base(ctx)
+			if reads > 1 {
+				live.sessions[nidEnded] = true
+			}
+			return live, err
+		},
+		Now: func() time.Time { return now },
+		w:   testWalker(),
+	}
+	err := a.recheck(context.Background(), filepath.Join(real, numberedDir, "100000000002"))
+	if err == nil || !strings.Contains(err.Error(), "running") {
+		t.Errorf("recheck = %v after %d process reads, want the resumed session kept", err, reads)
+	}
+}
