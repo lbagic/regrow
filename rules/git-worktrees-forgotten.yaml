@@ -1,0 +1,29 @@
+# Linked git worktrees with unmerged work that nothing touched for 30
+# days: commits no base branch holds and no merged pull request covers,
+# or uncommitted changes. Read in the same pass as git-worktrees
+# (internal/scanner/tool_git.go), which offers the finished ones.
+# Surface-only: a reminder of work left behind, never one keystroke
+# from gone.
+id: git-worktrees-forgotten
+title: Forgotten git worktrees
+category: dev-caches
+risk: surface-only
+tool_query: git-worktrees-forgotten
+note: Each row names the repository, the branch, the date of its last commit and what is unmerged. Merge or delete the work yourself, then `git worktree remove <path>`; a finished worktree moves to "Finished git worktrees".
+scans: "the worktrees `git-worktrees` reads, in the same pass"
+keeps:
+  - "a worktree changed in the last 30 days: any file or folder, or git moving its HEAD"
+  - "a worktree `git-worktrees` offers, and one with nothing unmerged: its commits merged and nothing changed (one with a submodule, say)"
+  - "the main worktree, one with a base branch checked out, and a locked, prunable or unborn one"
+regen:
+  story: n/a — regrow never deletes these; finish or drop the work, then remove the worktree.
+  cost: n/a
+sudo: false
+fixture:
+  items:
+    - label: app · spike · last commit 2026-09-09 · commits not merged
+      path: ~/workspace/app/.claude/worktrees/spike
+      bytes: 50000000
+    - label: app · notes · last commit 2026-10-01 · uncommitted files
+      path: ~/workspace/app/.claude/worktrees/notes
+      bytes: 1000000

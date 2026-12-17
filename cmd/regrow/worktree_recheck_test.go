@@ -61,7 +61,7 @@ func fixtureGit(t *testing.T, dir string, args ...string) {
 // run read of it. Synthetic: these tests never load the catalog.
 var worktreeRule = engine.Rule{
 	ID: "git-worktrees", Title: "Finished git worktrees", Category: "fixture", Risk: engine.RiskCaution,
-	NativeCommand: engine.Argv{"git", "-C", "{path}", "worktree", "remove", "{path}"},
+	NativeCommand: engine.Argv{"/bin/sh", "-c", `f=$(mktemp) || exit; printf '%s\n' .DS_Store >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s`, "sh", "{path}"},
 	PreAction:     engine.PreActionWorktreeRecheck,
 }
 
@@ -141,7 +141,11 @@ func TestWorktreeRecheckStopsTheRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := [][]string{{"git", "-C", wt, "worktree", "remove", wt}}
+	removal, err := worktreeRule.NativeCommand.ExpandItem(engine.Item{Path: wt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{removal}
 	if res.Done != 1 || res.Failed != 0 || !reflect.DeepEqual(ran, want) {
 		t.Fatalf("unchanged worktree: result %+v, ran %v, want the removal to run once", res, ran)
 	}
@@ -275,7 +279,10 @@ func TestEngineRechecksAWorktreeBeforeRemovingIt(t *testing.T) {
 		return planned.Plan.Actions[0], journal, result
 	}
 
-	removal := []string{"git", "-C", wt, "worktree", "remove", wt}
+	removal, err := worktreeRule.NativeCommand.ExpandItem(engine.Item{Path: wt})
+	if err != nil {
+		t.Fatal(err)
+	}
 	act, journal, res := run("1")
 	if !reflect.DeepEqual(act.Command, removal) || act.PreAction != engine.PreActionWorktreeRecheck || act.Bytes != 100 {
 		t.Fatalf("planned action = %+v, want the removal with its recheck and the worktree's bytes", act)

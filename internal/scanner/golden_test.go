@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lbagic/regrow/internal/engine"
 )
@@ -164,4 +165,8 @@ func TestGoldenNoStrays(t *testing.T) {
 }
 
 // nothingRunning is a process listing with no process in it.
-func nothingRunning(context.Context) (*runningSet, error) { return &runningSet{w: testWalker()}, nil }
+// nothingRunning is a machine with no process of the owner's, read a
+// month on, so that no fixture project reads as changed in the last day.
+func nothingRunning(context.Context) (*runningSet, error) {
+	return &runningSet{w: testWalker(), now: func() time.Time { return time.Now().Add(30 * 24 * time.Hour) }}, nil
+}

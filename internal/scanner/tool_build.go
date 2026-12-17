@@ -613,7 +613,7 @@ func (b *buildOutput) judge(ctx context.Context, roots []string, top string, hit
 	if active(newest) {
 		return keepAll(candidates, changed)
 	}
-	treeNewest, partial, err := b.treeNewest(ctx, project, now.Add(-b.idle))
+	treeNewest, partial, err := treeNewest(ctx, b.w, project, now.Add(-b.idle), false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -818,15 +818,15 @@ func (b *buildOutput) tracked(ctx context.Context, top string, rels []string) (i
 // ones inside its build folders included. A folder's own time does not
 // count: a Trash move out of it stamps it, regrow's own included, so
 // the first build folder to go would keep the project's second. A
-// node_modules is the exception: it is not entered, and its own time
-// shows an install. Left out as well: every .git entry (any `git
+// node_modules is the exception unless intoModules: it is not entered,
+// and its own time shows an install. Left out as well: every .git entry (any `git
 // status` stamps the admin dir; headMoved reads git's activity) and
 // Finder's .DS_Store. Once a time after cutoff is seen the walk stops
 // descending: the project is in use, whatever else it holds.
-func (b *buildOutput) treeNewest(ctx context.Context, top string, cutoff time.Time) (time.Time, bool, error) {
+func treeNewest(ctx context.Context, w *walker, top string, cutoff time.Time, intoModules bool) (time.Time, bool, error) {
 	var newest atomic.Int64
 	limit := cutoff.UnixNano()
-	partial, err := b.w.walk(ctx, top, func(dir string, batch []fs.DirEntry) ([]string, bool) {
+	partial, err := w.walk(ctx, top, func(dir string, batch []fs.DirEntry) ([]string, bool) {
 		var latest int64
 		var subdirs []string
 		ok := true
@@ -835,7 +835,7 @@ func (b *buildOutput) treeNewest(ctx context.Context, top string, cutoff time.Ti
 			if name == ".git" || name == ".DS_Store" {
 				continue
 			}
-			if e.IsDir() && name != "node_modules" {
+			if e.IsDir() && (intoModules || name != "node_modules") {
 				subdirs = append(subdirs, childPath(dir, name))
 				continue
 			}

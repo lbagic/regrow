@@ -2,33 +2,41 @@
 # (internal/scanner/tool_git.go) finds the repositories under the
 # project roots and the agent scratch dir and offers a linked worktree
 # only when all three hold: merged into the default branch (by
-# ancestry, or its branch's upstream is gone), untouched for 7 days,
-# and `git status --ignored` shows nothing but whole ignored build
-# directories, with no tracked file hidden from status. The main
-# worktree, and one that has a base branch checked out, are never
-# offered. Each worktree is its own item, keyed by its path ({arg}
-# would make a repository one item).
+# ancestry, its branch's upstream is gone, or GitHub has a merged pull
+# request whose head is the worktree's HEAD), untouched for 7 days, and
+# `git status --ignored` shows nothing but whole ignored build
+# directories and .DS_Store files, with no tracked file hidden from
+# status. The main worktree, and one that has a base branch checked
+# out, are never offered. Each worktree is its own item, keyed by its
+# path ({arg} would make a repository one item). The removal runs with
+# a temporary excludes file naming .DS_Store alone, so git deletes
+# Finder's files with the worktree and still refuses any other
+# untracked or modified file.
 id: git-worktrees
 title: Finished git worktrees
 category: dev-caches
 risk: caution
 tool_query: git-worktrees
-native_command: git -C {path} worktree remove {path}
+native_command:
+  - /bin/sh
+  - -c
+  - 'f=$(mktemp) || exit; printf ''%s\n'' .DS_Store >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s'
+  - sh
+  - "{path}"
 pre_action: worktree-recheck
-note: Removes the whole worktree folder with its ignored build output (node_modules, target, .next, dist, …); the plan names any other rule's items inside it. The branch and its commits stay in the repository. git refuses a worktree with modified or untracked files, and the recheck right before the removal refuses one that gained any other unclean file, or a commit on a detached HEAD, since the scan.
-scans: "nothing when the first git on `PATH` is macOS's `/usr/bin/git` and the developer tools `xcode-select` points at, Xcode or the Command Line Tools, are not installed (it would ask to install them); otherwise git repositories (a folder holding `.git`) up to 6 levels below `~/workspace`, `~/dev`, `~/projects`, `~/src`, `~/code` and `/tmp/claude-<uid>`, and their linked worktrees as git describes them (`worktree list`, `for-each-ref`, `rev-list`, `status --ignored`, `ls-files`, all with `--no-optional-locks`), with each worktree's file times"
+note: Removes the whole worktree folder with its ignored build output (node_modules, target, .next, dist, …) and Finder's .DS_Store files; the plan names any other rule's items inside it. The branch and its commits stay in the repository. git refuses a worktree with modified or untracked files, and the recheck right before the removal refuses one that gained any other unclean file, or a commit on a detached HEAD, since the scan. Worktrees with unmerged work that nothing touched for 30 days are listed under "Forgotten git worktrees".
+scans: "nothing when the first git on `PATH` is macOS's `/usr/bin/git` and the developer tools `xcode-select` points at, Xcode or the Command Line Tools, are not installed (it would ask to install them); otherwise git repositories (a folder holding `.git`) up to 6 levels below `~/workspace`, `~/dev`, `~/projects`, `~/src`, `~/code` and `/tmp/claude-<uid>`, and their linked worktrees as git describes them (`worktree list`, `for-each-ref`, `rev-list`, `status --ignored`, `ls-files`, all with `--no-optional-locks`), with each worktree's file times; for a branch merged by neither ancestry nor a gone upstream, idle and clean, in a repository whose `origin` is on github.com, `gh pr list --state merged` for the branch"
 keeps:
   - "the main worktree, and a worktree with `main`, `master` or the default branch checked out"
-  - "a worktree whose commits are in none of `main`, `master`, `origin/main`, `origin/master` and the remote's default branch, unless its branch's upstream is gone"
+  - "a worktree whose commits are in none of `main`, `master`, `origin/main`, `origin/master` and the remote's default branch, unless its branch's upstream is gone or GitHub has a pull request from its branch (or the branch of origin it tracks, when that is no base) merged into one of them whose head commit is the worktree's HEAD; with `gh` missing or failing, or `origin` not on github.com, no pull request counts"
   - "a worktree changed in the last 7 days: any file or folder, or git moving its HEAD"
-  - "a worktree where `git status --ignored` shows anything but whole ignored build folders (`node_modules`, `target`, `dist`, `.venv` and the like), so an ignored `.env` keeps it; and one with a tracked file flagged assume-unchanged or skip-worktree"
+  - "a worktree where `git status --ignored` shows anything but whole ignored build folders (`node_modules`, `target`, `dist`, `.venv` and the like) and `.DS_Store` files, so an ignored `.env` or any other untracked file keeps it; and one with a tracked file flagged assume-unchanged or skip-worktree"
   - "a locked or prunable worktree, one in the middle of a rebase, merge, cherry-pick, revert or bisect, and one that has or had a submodule"
   - "every worktree of a repository with no `origin/HEAD`, `main` or `master` to compare against"
 regen:
   story: git worktree add <path> <branch> checks the branch out again; installs and builds recreate the build output.
   cost: seconds for the checkout; minutes to reinstall and rebuild
 sudo: false
-beta: true
 fixture:
   items:
     - label: feature-a (merged)
@@ -37,3 +45,6 @@ fixture:
     - label: fix-b (upstream gone)
       path: ~/workspace/app/.claude/worktrees/fix-b
       bytes: 300000000
+    - label: fix-c (PR #12 merged)
+      path: ~/workspace/app/.claude/worktrees/fix-c
+      bytes: 200000000

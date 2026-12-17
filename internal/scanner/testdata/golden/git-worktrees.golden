@@ -1,2 +1,3 @@
-[native] git-worktrees: git -C ~/workspace/app/.claude/worktrees/feature-a worktree remove ~/workspace/app/.claude/worktrees/feature-a  (pre: worktree-recheck)
-[native] git-worktrees: git -C ~/workspace/app/.claude/worktrees/fix-b worktree remove ~/workspace/app/.claude/worktrees/fix-b  (pre: worktree-recheck)
+[native] git-worktrees: /bin/sh -c f=$(mktemp) || exit; printf '%s\n' .DS_Store >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s sh ~/workspace/app/.claude/worktrees/feature-a  (pre: worktree-recheck)
+[native] git-worktrees: /bin/sh -c f=$(mktemp) || exit; printf '%s\n' .DS_Store >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s sh ~/workspace/app/.claude/worktrees/fix-b  (pre: worktree-recheck)
+[native] git-worktrees: /bin/sh -c f=$(mktemp) || exit; printf '%s\n' .DS_Store >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s sh ~/workspace/app/.claude/worktrees/fix-c  (pre: worktree-recheck)

@@ -248,7 +248,7 @@ func TestValidate(t *testing.T) {
 		{
 			"unless_running naming nothing",
 			func(r *Rule) { r.UnlessRunning = &UnlessRunning{}; r.PreAction = PreActionRunningRecheck },
-			"unless_running names no app, command or inside",
+			"unless_running names no app, command, inside or project_idle",
 		},
 		{
 			"unless_running with an empty name",
