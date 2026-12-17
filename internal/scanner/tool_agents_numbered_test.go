@@ -32,7 +32,22 @@ const (
 	nidShared   = "10000000-0000-4000-8000-000000000008"
 	nidResumed  = "10000000-0000-4000-8000-000000000009"
 	nidInside   = "10000000-0000-4000-8000-00000000000a"
+	nidLeft     = "10000000-0000-4000-8000-00000000000b"
 )
+
+// addLeftover puts in the doomed folder what a delete of s/<num> left,
+// changed at age, and the transcript of its session id, which names
+// the folder's own path, changed at chat.
+func addLeftover(t *testing.T, real, config, num, id string, age, chat time.Time) string {
+	t.Helper()
+	left := filepath.Join(real, doomedDir, numberedDir+"."+num+".0badf00d")
+	writeFile(t, filepath.Join(left, "scratchpad", "out.bin"), 500_000)
+	ageTree(t, left, age)
+	transcript := filepath.Join(config, "projects", projDir, id+".jsonl")
+	writeText(t, transcript, transcriptLines(filepath.Join(real, numberedDir, num, "scratchpad")))
+	setAge(t, transcript, chat)
+	return left
+}
 
 // numbered is one s/<number> folder of the fixture: the session that
 // names it, its scratch's age and size, and its transcript's age.
@@ -336,9 +351,9 @@ func TestAgentScratchPruneEndToEnd(t *testing.T) {
 	rule := catalog[i]
 	live := numberedLive(real, config)
 	clock := func() time.Time { return now }
-	// A delete that stopped midway, a crash say, left a folder aside.
-	leftover := filepath.Join(real, doomedDir, "100000000050.0badf00d")
-	writeFile(t, filepath.Join(leftover, "scratchpad", "out.bin"), 500_000)
+	// A delete that stopped midway, a crash say, left the oldest ended
+	// session's folder aside.
+	leftover := addLeftover(t, real, config, "100000000050", nidLeft, now.Add(-120*time.Hour), now.Add(-120*time.Hour))
 	plan, survey, err := engine.PrunePlan(context.Background(), engine.Host{Home: home}, rule, engine.PruneRequest{
 		Now: now, Free: 10_000_000, Target: 14_000_000, Volume: real,
 		Items: func(ctx context.Context, _ engine.Rule) ([]engine.Item, error) {
@@ -355,8 +370,8 @@ func TestAgentScratchPruneEndToEnd(t *testing.T) {
 			t.Errorf("action %+v: want the in-process delete under the recheck", a)
 		}
 	}
-	if want := []string{"100000000050.0badf00d", "100000000001", "100000000002"}; !slices.Equal(planned, want) {
-		t.Fatalf("planned %v, want the interrupted delete's leftover, then the two oldest ended sessions, enough for 4 MB: %v (survey %+v)", planned, want, survey)
+	if want := []string{filepath.Base(leftover), "100000000001", "100000000002"}; !slices.Equal(planned, want) {
+		t.Fatalf("planned %v, want the three oldest ended sessions, one a delete's leftover, enough for 4 MB: %v (survey %+v)", planned, want, survey)
 	}
 
 	logPath := filepath.Join(t.TempDir(), "oplog.jsonl")
@@ -649,13 +664,14 @@ func TestRemoveTree(t *testing.T) {
 func TestAgentSessionsKeepAFolderHoldingAMount(t *testing.T) {
 	now := time.Now()
 	root, real, _, config := numberedFixture(t, now)
-	leftover := filepath.Join(real, doomedDir, "100000000050.0badf00d")
-	writeFile(t, filepath.Join(leftover, "x"), 100)
+	leftover := addLeftover(t, real, config, "100000000050", nidLeft, now.Add(-120*time.Hour), now.Add(-120*time.Hour))
 	mounts := []string{
 		"/",
 		// Spelled as the mount table spells /tmp paths on macOS.
 		filepath.Join(real, numberedDir, "100000000002", "scratchpad", "mnt"),
 		filepath.Join(leftover, "mnt"),
+		// A volume mounted on the folder itself.
+		filepath.Join(real, numberedDir, "100000000003"),
 	}
 	var mountErr error
 	a := func() *agentSessions {
@@ -671,7 +687,7 @@ func TestAgentSessionsKeepAFolderHoldingAMount(t *testing.T) {
 		got = append(got, filepath.Base(it.Path))
 	}
 	slices.Sort(got)
-	if want := []string{"100000000001", "100000000003"}; !slices.Equal(got, want) {
+	if want := []string{"100000000001"}; !slices.Equal(got, want) {
 		t.Errorf("ended %v, want %v", got, want)
 	}
 	kept, _ := a().Kept(context.Background())
@@ -685,10 +701,179 @@ func TestAgentSessionsKeepAFolderHoldingAMount(t *testing.T) {
 			if !strings.HasSuffix(it.Label, "holds a mounted volume at mnt; unmount it first") {
 				t.Errorf("leftover label %q", it.Label)
 			}
+		case "100000000003":
+			if !strings.Contains(it.Label, "holds a mounted volume") {
+				t.Errorf("label %q, want the folder a volume is mounted on kept", it.Label)
+			}
 		}
 	}
 	mountErr = errors.New("getfsstat failed")
 	if ended, _ := a().Ended(context.Background()); len(ended) != 0 {
 		t.Errorf("ended %d folders with the mount table unread, want none", len(ended))
+	}
+}
+
+// A session resumed while the recheck walks its folder has registered
+// before it writes anything; the recheck reads the processes again
+// after its walk. A scan's Trash move has no other guard.
+func TestRecheckSeesAResumeDuringItsWalk(t *testing.T) {
+	now := time.Now()
+	_, real, _, config := numberedFixture(t, now)
+	reads := 0
+	base := numberedLive(real, config)
+	a := &agentSessions{
+		Live: func(ctx context.Context) (liveness, error) {
+			reads++
+			live, err := base(ctx)
+			if reads > 1 {
+				live.sessions[nidEnded] = true
+			}
+			return live, err
+		},
+		Now: func() time.Time { return now },
+		w:   testWalker(),
+	}
+	err := a.recheck(context.Background(), filepath.Join(real, numberedDir, "100000000002"))
+	if err == nil || !strings.Contains(err.Error(), "running") {
+		t.Errorf("recheck = %v after %d process reads, want the resumed session kept", err, reads)
+	}
+}
+
+// A leftover's name gives back the path it was taken from, for both
+// layouts; any other name gives none.
+func TestLeftoverName(t *testing.T) {
+	dir := filepath.Join("/r", doomedDir)
+	for name, want := range map[string]agentSession{
+		"s.100000000002.0badf00d":                {numbered: true, origin: "/r/s/100000000002"},
+		"-Users-x-a.b." + nidEnded + ".0badf00d": {refs: []sessionRef{{"-Users-x-a.b", nidEnded}}, origin: "/r/-Users-x-a.b/" + nidEnded},
+		"100000000002.0badf00d":                  {},
+		"s.100000000002.0bad":                    {},
+		"s.notanumber.0badf00d":                  {},
+		".." + "." + nidEnded + ".0badf00d":      {},
+		doomedDir + "." + nidEnded + ".0badf00d": {},
+	} {
+		got := leftover(filepath.Join(dir, name))
+		if got.origin != want.origin || got.numbered != want.numbered || !slices.Equal(got.refs, want.refs) || !got.doomed {
+			t.Errorf("leftover(%q) = %+v, want %+v", name, got, want)
+		}
+	}
+}
+
+// A leftover is judged as its session's: one whose session runs, was
+// resumed or made its folder again is kept, and so is one whose name
+// does not say whose it was. A crash between the rename and the second
+// process read leaves such a folder unchecked.
+func TestAgentSessionsJudgeALeftoverAsItsSession(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-120 * time.Hour)
+	for _, tc := range []struct {
+		name, want string
+		setup      func(t *testing.T, real, config string, live *liveness)
+	}{
+		{"ended", "", nil},
+		{"running", "running", func(_ *testing.T, _, _ string, l *liveness) { l.sessions[nidLeft] = true }},
+		{"working in its old path", "a running process works inside it", func(_ *testing.T, real, _ string, l *liveness) {
+			l.paths = append(l.paths, filepath.Join(real, numberedDir, "100000000050", "scratchpad"))
+		}},
+		{"resumed", "transcript changed within 24h", func(t *testing.T, _, config string, _ *liveness) {
+			setAge(t, filepath.Join(config, "projects", projDir, nidLeft+".jsonl"), now)
+		}},
+		{"folder made again", "made 100000000050 again", func(t *testing.T, real, _ string, _ *liveness) {
+			writeFile(t, filepath.Join(real, numberedDir, "100000000050", "scratchpad", "new.txt"), 10)
+			ageTree(t, filepath.Join(real, numberedDir, "100000000050"), old)
+		}},
+	} {
+		root, real, _, config := numberedFixture(t, now)
+		left := addLeftover(t, real, config, "100000000050", nidLeft, old, old)
+		base := numberedLive(real, config)
+		live := func(ctx context.Context) (liveness, error) {
+			l, err := base(ctx)
+			if tc.setup != nil {
+				tc.setup(t, real, config, &l)
+			}
+			return l, err
+		}
+		a := &agentSessions{Root: root, Live: live, Now: func() time.Time { return now }, w: testWalker()}
+		ended, _ := a.Ended(context.Background())
+		offered := slices.ContainsFunc(ended, func(it engine.Item) bool { return it.Path == left })
+		recheck := (&agentSessions{Live: live, Now: func() time.Time { return now }, w: testWalker()}).recheck(context.Background(), left)
+		if tc.want == "" {
+			if !offered || recheck != nil {
+				t.Errorf("%s: offered %v, recheck %v; want the leftover deleted", tc.name, offered, recheck)
+			}
+			continue
+		}
+		if offered || recheck == nil || !strings.Contains(recheck.Error(), tc.want) {
+			t.Errorf("%s: offered %v, recheck %v; want it kept: %s", tc.name, offered, recheck, tc.want)
+		}
+	}
+
+	root, real, _, config := numberedFixture(t, now)
+	odd := filepath.Join(real, doomedDir, "100000000050.0badf00d")
+	writeFile(t, filepath.Join(odd, "x"), 100)
+	ageTree(t, odd, old)
+	a := &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}
+	ended, _ := a.Ended(context.Background())
+	if slices.ContainsFunc(ended, func(it engine.Item) bool { return it.Path == odd }) {
+		t.Error("a leftover whose name does not say whose it was is offered")
+	}
+}
+
+// When the woken session has made its folder again, the leftover cannot
+// go back; the scan then keeps it while the session runs.
+func TestRemoveAgentScratchFailedPutBackStaysItsSessions(t *testing.T) {
+	now := time.Now()
+	root, real, _, config := numberedFixture(t, now)
+	folder := filepath.Join(real, numberedDir, "100000000002")
+	reads := 0
+	base := numberedLive(real, config)
+	live := func(ctx context.Context) (liveness, error) {
+		reads++
+		l, err := base(ctx)
+		if reads > 1 {
+			writeFile(t, filepath.Join(folder, "scratchpad", "new.txt"), 10)
+			l.sessions[nidEnded] = true
+		}
+		return l, err
+	}
+	a := &agentSessions{Live: live, Now: func() time.Time { return now }, w: testWalker()}
+	if _, err := a.remove(context.Background(), folder, now.Add(-time.Second)); err == nil || !strings.Contains(err.Error(), "could not be put back") {
+		t.Fatalf("remove = %v, want the put-back to fail", err)
+	}
+	scan := &agentSessions{Root: root, Live: live, Now: func() time.Time { return now }, w: testWalker()}
+	ended, _ := scan.Ended(context.Background())
+	for _, it := range ended {
+		if strings.Contains(it.Path, doomedDir) {
+			t.Errorf("offered %s while its session runs", it.Path)
+		}
+	}
+}
+
+// A leftover the delete cannot finish (a locked file) is kept a day
+// before a prune tries it again, not planned on every tick.
+func TestRemoveAgentScratchFailedDeleteWaitsADay(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("file flags are set on macOS only")
+	}
+	now := time.Now()
+	old := now.Add(-120 * time.Hour)
+	root, real, _, config := numberedFixture(t, now)
+	left := addLeftover(t, real, config, "100000000050", nidLeft, old, old)
+	locked := filepath.Join(left, "scratchpad", "out.bin")
+	if err := unix.Chflags(locked, unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Chflags(locked, 0) })
+	a := &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}
+	if _, err := a.remove(context.Background(), left, now); err == nil {
+		t.Fatal("the delete of a locked file passed")
+	}
+	ended, _ := a.Ended(context.Background())
+	if slices.ContainsFunc(ended, func(it engine.Item) bool { return it.Path == left }) {
+		t.Error("a leftover whose delete just failed is offered again")
+	}
+	later := &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now.Add(25 * time.Hour) }, w: testWalker()}
+	if ended, _ := later.Ended(context.Background()); !slices.ContainsFunc(ended, func(it engine.Item) bool { return it.Path == left }) {
+		t.Error("a day later the leftover is not offered again")
 	}
 }

@@ -270,8 +270,6 @@ func (e *Executor) prune(ctx context.Context, a engine.Action, runNative func(co
 	}, runNative)
 }
 
-// measured runs a native command that deletes directly and counts what
-// it deleted with the measure the action names.
 // remove runs the action's pre-action, then its in-process delete,
 // telling the delete when the pre-action began.
 func (e *Executor) remove(ctx context.Context, a engine.Action, now func() time.Time) (*oplog.Pruned, error) {
@@ -287,6 +285,8 @@ func (e *Executor) remove(ctx context.Context, a engine.Action, now func() time.
 	return &oplog.Pruned{Files: u.Files, Bytes: u.Bytes}, err
 }
 
+// measured runs a native command that deletes directly and counts what
+// it deleted with the measure the action names.
 func (e *Executor) measured(ctx context.Context, a engine.Action, runNative func(context.Context, []string) error) (*oplog.Pruned, error) {
 	m := e.Measures[a.Measure]
 	if m == nil {

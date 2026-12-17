@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -17,10 +18,44 @@ import (
 )
 
 // doomedDir holds, under the scratch root, the folders a prune has
-// taken from their sessions and is deleting. Only regrow writes it; a
-// folder left there by a delete that did not finish is offered first,
-// and deleted with no further check.
+// taken from their sessions and is deleting, each named
+// <parent>.<name>.<random> after the path it was taken from. Only
+// regrow writes it; a folder left there by a delete that did not
+// finish is judged again as its session's, by that name.
 const doomedDir = ".regrow-doomed"
+
+// leftover is the session folder a delete left in doomedDir at path:
+// its origin, and its refs for an old-layout one, parsed from its
+// name. origin is "" for a name regrow does not give.
+func leftover(path string) agentSession {
+	s := agentSession{path: path, doomed: true}
+	rest, rnd, ok := cutLast(filepath.Base(path), '.')
+	if !ok || len(rnd) != 8 {
+		return s
+	}
+	parent, base, ok := cutLast(rest, '.')
+	if !ok || parent == "" || parent == "." || parent == ".." || parent == doomedDir {
+		return s
+	}
+	switch {
+	case sessionIDRe.MatchString(base):
+		s.refs = []sessionRef{{parent, base}}
+	case parent == numberedDir && scratchNumRe.MatchString(base):
+		s.numbered = true
+	default:
+		return s
+	}
+	s.origin = filepath.Join(filepath.Dir(filepath.Dir(path)), parent, base)
+	return s
+}
+
+func cutLast(s string, sep byte) (before, after string, ok bool) {
+	i := strings.LastIndexByte(s, sep)
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+1:], true
+}
 
 // RemoveAgentScratch is agent-scratch's in-process delete: it takes the
 // folder from its session's path in one rename, reads the processes
@@ -32,9 +67,8 @@ func RemoveAgentScratch(ctx context.Context, path string, checked time.Time) (en
 }
 
 func (a *agentSessions) remove(ctx context.Context, path string, checked time.Time) (engine.CacheUsage, error) {
-	parent := filepath.Dir(path)
-	if filepath.Base(parent) == doomedDir {
-		return removeTree(path, nil)
+	if filepath.Base(filepath.Dir(path)) == doomedDir {
+		return a.removeAside(path)
 	}
 	live, err := a.live(ctx)
 	if err != nil {
@@ -61,18 +95,32 @@ func (a *agentSessions) remove(ctx context.Context, path string, checked time.Ti
 		reason = "a claude process that registers nowhere started since the recheck, and may be resuming it"
 	}
 	if reason == "" {
-		return removeTree(doomed, nil)
+		return a.removeAside(doomed)
 	}
 	kept := fmt.Errorf("%s is kept now: %s", filepath.Base(path), reason)
 	if err := os.Rename(doomed, path); err != nil {
+		// The scan judges it as its session's from now on.
 		return engine.CacheUsage{}, errors.Join(kept, fmt.Errorf("it could not be put back, and waits in %s: %w", doomed, err))
 	}
 	return engine.CacheUsage{}, kept
 }
 
+// removeAside deletes a folder in doomedDir. One that fails is marked
+// changed now, so the scan keeps it a day, as it keeps any scratch
+// changed within the window, before a prune tries it again.
+func (a *agentSessions) removeAside(doomed string) (engine.CacheUsage, error) {
+	u, err := removeTree(doomed, nil)
+	if err != nil {
+		now := unix.NsecToTimespec(a.now().UnixNano())
+		_ = unix.UtimesNanoAt(unix.AT_FDCWD, doomed, []unix.Timespec{now, now}, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	return u, err
+}
+
 // takeAside renames the folder into the doomed folder beside its
 // session folders, on the same volume: its session's path is gone in
-// one step, however large the folder.
+// one step, however large the folder. The new name keeps the old path
+// (leftover).
 func takeAside(path string) (string, error) {
 	root := filepath.Dir(filepath.Dir(path))
 	dir := filepath.Join(root, doomedDir)
@@ -88,7 +136,7 @@ func takeAside(path string) (string, error) {
 	}
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
-	doomed := filepath.Join(dir, filepath.Base(path)+"."+hex.EncodeToString(b))
+	doomed := filepath.Join(dir, filepath.Base(filepath.Dir(path))+"."+filepath.Base(path)+"."+hex.EncodeToString(b))
 	if err := os.Rename(path, doomed); err != nil {
 		return "", err
 	}
@@ -138,7 +186,10 @@ func (t *treeRemover) removeAt(dirfd int, dir, name string) error {
 		return fmt.Errorf("stat %s: %w", path, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		if err := unix.Unlinkat(dirfd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		if err := unix.Unlinkat(dirfd, name, 0); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return nil
+			}
 			return fmt.Errorf("delete %s: %w", path, err)
 		}
 		t.done.Files++
@@ -150,7 +201,7 @@ func (t *treeRemover) removeAt(dirfd int, dir, name string) error {
 	if t.devOf(path, &st) != t.dev {
 		return fmt.Errorf("%s is on another volume (a mount), so it is left as it is", path)
 	}
-	fd, err := t.openDir(dirfd, name, path)
+	fd, err := t.openDir(dirfd, name, path, &st)
 	if err != nil {
 		return err
 	}
@@ -192,11 +243,16 @@ func (t *treeRemover) removeAt(dirfd int, dir, name string) error {
 // openDir opens a folder by name, following no link. A folder its
 // owner may not read is opened to its owner first, by name relative to
 // its parent's handle and without following a link, since it has no
-// handle of its own until then.
-func (t *treeRemover) openDir(dirfd int, name, path string) (int, error) {
+// handle of its own until then; only when the name is still the folder
+// seen (a folder cannot be hard-linked, so no file outside shares it).
+func (t *treeRemover) openDir(dirfd int, name, path string, seen *unix.Stat_t) (int, error) {
 	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fd, err := unix.Openat(dirfd, name, flags, 0)
 	if errors.Is(err, unix.EACCES) {
+		var now unix.Stat_t
+		if serr := unix.Fstatat(dirfd, name, &now, unix.AT_SYMLINK_NOFOLLOW); serr != nil || now.Mode&unix.S_IFMT != unix.S_IFDIR || now.Ino != seen.Ino || now.Dev != seen.Dev {
+			return -1, fmt.Errorf("%s changed while it was being deleted, so it is left", path)
+		}
 		if cerr := unix.Fchmodat(dirfd, name, 0o700, unix.AT_SYMLINK_NOFOLLOW); cerr != nil {
 			return -1, fmt.Errorf("open %s to delete it: %w", path, cerr)
 		}

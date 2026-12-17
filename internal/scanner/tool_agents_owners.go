@@ -37,12 +37,16 @@ type scratchOwners struct {
 // folders under numbered to the sessions that name them. A transcript
 // last written before the oldest folder was made cannot name it, so
 // only newer ones are read; a folder whose birth cannot be read makes
-// every transcript count.
-func (a *agentSessions) owners(ctx context.Context, live liveness, numbered string, folders []string) scratchOwners {
+// every transcript count. born maps a folder that a delete took aside
+// to where it is now, whose birth is its own.
+func (a *agentSessions) owners(ctx context.Context, live liveness, numbered string, folders []string, born map[string]string) scratchOwners {
 	w := a.walker()
 	out := scratchOwners{names: map[string][]sessionRef{}, complete: !live.configsPartial && len(live.configs) > 0}
 	var since time.Time
 	for i, f := range folders {
+		if at, ok := born[f]; ok {
+			f = at
+		}
 		fi, err := w.lstat(ctx, f)
 		if err != nil {
 			since = time.Time{}

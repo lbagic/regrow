@@ -227,8 +227,10 @@ type agentSession struct {
 	refs []sessionRef
 	// numbered: an s/<number> folder, whose owners its transcripts name.
 	numbered bool
-	// doomed: a folder a delete took aside and did not finish.
+	// doomed: a folder a delete took aside and did not finish; origin
+	// is the path it was taken from, "" when its name does not say.
 	doomed bool
+	origin string
 }
 
 func (s agentSession) label() string {
@@ -288,28 +290,29 @@ func (a *agentSessions) list(ctx context.Context) (ended, kept []engine.Item, er
 	}
 	holders := map[string][]sessionRef{}
 	var numbered []string
+	born := map[string]string{}
 	for _, s := range sessions {
-		if s.doomed {
-			continue
+		switch {
+		case s.doomed && s.origin == "":
+		case s.numbered:
+			numbered = append(numbered, s.home())
+			born[s.home()] = s.path
+		default:
+			holders[s.refs[0].id] = append(holders[s.refs[0].id], s.refs[0])
 		}
-		if s.numbered {
-			numbered = append(numbered, s.path)
-			continue
-		}
-		holders[s.refs[0].id] = append(holders[s.refs[0].id], s.refs[0])
 	}
 	var owners scratchOwners
 	if len(numbered) > 0 {
-		owners = a.owners(ctx, live, filepath.Join(root, numberedDir), numbered)
+		owners = a.owners(ctx, live, filepath.Join(root, numberedDir), numbered, born)
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
 	}
 	for i, s := range sessions {
 		switch {
-		case s.doomed:
+		case s.doomed && s.origin == "":
 		case s.numbered:
-			s.refs = owners.names[s.path]
+			s.refs = owners.names[s.home()]
 		default:
 			s.refs = holders[s.refs[0].id]
 		}
@@ -350,27 +353,17 @@ func (a *agentSessions) judge(ctx context.Context, s agentSession, live liveness
 		return engine.Item{}, "", found, err
 	}
 	mounted, merr := a.mountedIn(s.path)
-	if s.doomed {
-		switch {
-		case live.inside(s.path):
-			reason = "a running process works inside it"
-		case merr != nil || mounted != "":
-			reason = mountReason(s.path, mounted, merr)
-		}
-		if err := ctx.Err(); err != nil {
-			return engine.Item{}, "", false, err
-		}
-		// First in the plan: a delete already judged it, and the
-		// delete reopens what it cannot read.
-		return engine.Item{Path: s.path, Label: s.label(), Bytes: u.Bytes}, reason, true, nil
-	}
 	changed, complete := a.transcript(ctx, live, s.refs)
 	now := a.now()
 	switch {
+	case s.doomed && s.origin == "":
+		reason = "its name does not say whose it was"
 	case slices.ContainsFunc(s.refs, func(r sessionRef) bool { return live.sessions[r.id] }):
 		reason = "running"
-	case live.inside(s.path):
+	case live.inside(s.path) || live.inside(s.home()):
 		reason = "a running process works inside it"
+	case s.doomed && a.exists(ctx, s.origin):
+		reason = "its session has made " + filepath.Base(s.origin) + " again, so it may have been resumed"
 	case s.numbered && !named:
 		reason = "a transcript could not be read, so which session it is cannot be told"
 	case s.numbered && len(s.refs) == 0:
@@ -381,10 +374,13 @@ func (a *agentSessions) judge(ctx context.Context, s agentSession, live liveness
 		reason = "scratch " + live.recent(u.Newest, now)
 	case !complete:
 		reason = "transcript not fully readable"
-	case u.Partial:
-		reason = "not fully readable, so git worktrees inside cannot be ruled out"
 	case merr != nil || mounted != "":
 		reason = mountReason(s.path, mounted, merr)
+	case s.doomed:
+		// Its worktrees were ruled out before it was taken aside, and
+		// the delete reopens what it cannot read.
+	case u.Partial:
+		reason = "not fully readable, so git worktrees inside cannot be ruled out"
 	default:
 		reason = worktreeReason(linkedOutside(ctx, w, s.path, links))
 	}
@@ -422,7 +418,32 @@ func (a *agentSessions) recheck(ctx context.Context, path string) error {
 	case reason != "":
 		return fmt.Errorf("session %s is kept now: %s", s.name(), reason)
 	}
+	// The walk above can take seconds; a session resumed meanwhile has
+	// registered, or works in the folder, before it writes anything.
+	live, err = a.live(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot tell whether the session of %s is running: %w", s.name(), err)
+	}
+	switch {
+	case slices.ContainsFunc(s.refs, func(r sessionRef) bool { return live.sessions[r.id] }):
+		return fmt.Errorf("session %s is kept now: running", s.name())
+	case live.inside(path) || live.inside(s.home()):
+		return fmt.Errorf("session %s is kept now: a running process works inside it", s.name())
+	}
 	return nil
+}
+
+// home is the session's own path: where a leftover was taken from.
+func (s agentSession) home() string {
+	if s.doomed {
+		return s.origin
+	}
+	return s.path
+}
+
+func (a *agentSessions) exists(ctx context.Context, path string) bool {
+	_, err := a.walker().lstat(ctx, path)
+	return !absent(err)
 }
 
 func (s agentSession) name() string {
@@ -443,7 +464,7 @@ func (a *agentSessions) mountedIn(dir string) (string, error) {
 		return "", err
 	}
 	for _, m := range mounts {
-		if strings.HasPrefix(scanSpelling(m), dir+string(filepath.Separator)) {
+		if m = scanSpelling(m); m == dir || strings.HasPrefix(m, dir+string(filepath.Separator)) {
 			return m, nil
 		}
 	}
@@ -467,31 +488,50 @@ func (a *agentSessions) sessionAt(ctx context.Context, path string, live livenes
 	s := agentSession{path: path}
 	switch {
 	case filepath.Base(parent) == doomedDir:
-		s.doomed = true
-		return s, true, nil
+		s = leftover(path)
+		switch {
+		case s.origin == "":
+			return s, true, nil
+		case s.numbered:
+			return a.numberedAt(ctx, live, s)
+		}
+		return a.heldAt(ctx, s)
 	case filepath.Base(parent) == numberedDir && scratchNumRe.MatchString(base):
 		s.numbered = true
-		owners := a.owners(ctx, live, parent, []string{path})
-		if err := ctx.Err(); err != nil {
-			return s, false, err
-		}
-		s.refs = owners.names[path]
-		return s, owners.complete, nil
+		return a.numberedAt(ctx, live, s)
 	case sessionIDRe.MatchString(base):
-		project := filepath.Base(parent)
-		projects, err := holdersOf(ctx, a.walker(), filepath.Dir(parent), base)
-		if err != nil {
-			return s, false, fmt.Errorf("cannot tell which projects hold session %s: %w", base[:8], err)
-		}
-		if !slices.Contains(projects, project) {
-			projects = append(projects, project)
-		}
-		for _, p := range projects {
-			s.refs = append(s.refs, sessionRef{p, base})
-		}
-		return s, true, nil
+		s.refs = []sessionRef{{filepath.Base(parent), base}}
+		return a.heldAt(ctx, s)
 	}
 	return s, false, fmt.Errorf("%s is not an agent session's scratch", path)
+}
+
+// numberedAt fills in the sessions whose transcripts name s's home.
+func (a *agentSessions) numberedAt(ctx context.Context, live liveness, s agentSession) (agentSession, bool, error) {
+	home := s.home()
+	owners := a.owners(ctx, live, filepath.Dir(home), []string{home}, map[string]string{home: s.path})
+	if err := ctx.Err(); err != nil {
+		return s, false, err
+	}
+	s.refs = owners.names[home]
+	return s, owners.complete, nil
+}
+
+// heldAt fills in every project holding scratch for s's session id.
+func (a *agentSessions) heldAt(ctx context.Context, s agentSession) (agentSession, bool, error) {
+	project, id := s.refs[0].project, s.refs[0].id
+	projects, err := holdersOf(ctx, a.walker(), filepath.Dir(filepath.Dir(s.home())), id)
+	if err != nil {
+		return s, false, fmt.Errorf("cannot tell which projects hold session %s: %w", id[:8], err)
+	}
+	if !slices.Contains(projects, project) {
+		projects = append(projects, project)
+	}
+	s.refs = nil
+	for _, p := range projects {
+		s.refs = append(s.refs, sessionRef{p, id})
+	}
+	return s, true, nil
 }
 
 // listSessions finds <root>/<project>/<session-id> and
@@ -522,7 +562,7 @@ func listSessions(ctx context.Context, w *walker, root string) (sessions []agent
 			switch {
 			case !e.IsDir():
 			case p.Name() == doomedDir:
-				sessions = append(sessions, agentSession{path: filepath.Join(dir, e.Name()), doomed: true})
+				sessions = append(sessions, leftover(filepath.Join(dir, e.Name())))
 			case sessionIDRe.MatchString(e.Name()):
 				sessions = append(sessions, agentSession{path: filepath.Join(dir, e.Name()), refs: []sessionRef{{p.Name(), e.Name()}}})
 			case p.Name() == numberedDir && scratchNumRe.MatchString(e.Name()):
