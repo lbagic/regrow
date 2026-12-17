@@ -82,7 +82,7 @@ func Bucket(r Rule) string {
 		return BucketShownOnly
 	case len(r.NativeCommand) > 0 && r.PreAction == PreActionVolumeExport:
 		return BucketExported
-	case len(r.NativeCommand) > 0 || r.Prune != nil:
+	case len(r.NativeCommand) > 0:
 		return BucketFreesNow
 	default:
 		return BucketAfterTrash

@@ -53,14 +53,25 @@ var scratchNumRe = regexp.MustCompile(`^[0-9]+$`)
 // numbered session folders.
 const numberedDir = "s"
 
+// lsofCwds lists the working folders of the user's processes. A folder
+// lsof escaped is kept as printed: a scratch folder's path holds nothing
+// lsof escapes, so a process working below it still starts with it.
+func lsofCwds(ctx context.Context) ([]string, error) {
+	out, err := processTool(ctx, "lsof", "-a", "-u", strconv.Itoa(os.Getuid()), "-d", "cwd", "-F", "pn")
+	if err != nil {
+		return nil, err
+	}
+	return mappedNames(string(out), os.Getpid())
+}
+
 // liveness is what the running processes say about the sessions.
 type liveness struct {
 	// sessions holds the ids of sessions a running process belongs to.
 	sessions map[string]bool
 	// paths are where running processes work: each registered
-	// session's working directory and every process's argv[0] that is
-	// an absolute path (ps comm, the executable only for a process
-	// started by its full path).
+	// session's working directory, every process's working directory
+	// (lsof), and every process's argv[0] that is an absolute path (ps
+	// comm, the executable only for a process started by its full path).
 	paths []string
 	// configs are the config folders whose projects/ may hold a
 	// session's transcript. configsPartial: the search for them was
@@ -161,7 +172,7 @@ func (a *agentSessions) live(ctx context.Context) (liveness, error) {
 	if a.Live != nil {
 		return a.Live(ctx)
 	}
-	return claudeLiveness(ctx, a.walker(), claudeHost{own: claudeConfigDir(), home: claudeHomeConfig(), procs: psProcesses, lines: psLines})
+	return claudeLiveness(ctx, a.walker(), claudeHost{own: claudeConfigDir(), home: claudeHomeConfig(), procs: psProcesses, lines: psLines, cwds: lsofCwds})
 }
 
 // transcript is the newest change to the transcripts of the sessions
@@ -694,6 +705,9 @@ type claudeHost struct {
 	// lines returns the `ps -E` line of each process that still runs:
 	// its arguments, then its environment.
 	lines func(ctx context.Context, pids []int) (map[int]string, error)
+	// cwds lists the working folders of the user's processes; nil
+	// lists none.
+	cwds func(ctx context.Context) ([]string, error)
 }
 
 // claudeLiveness reads Claude Code's session registries: a running
@@ -796,6 +810,19 @@ func claudeLiveness(ctx context.Context, w *walker, h claudeHost) (liveness, err
 	for _, p := range procs {
 		if filepath.IsAbs(p.exe) {
 			live.paths = append(live.paths, scanSpelling(p.exe))
+		}
+	}
+	// Any process working in a scratch folder keeps it: autotrim deletes
+	// with no Trash, so a dev server left running there must not lose it.
+	if h.cwds != nil {
+		cwds, err := h.cwds(ctx)
+		if err != nil {
+			return liveness{}, fmt.Errorf("working folders of your processes: %w", err)
+		}
+		for _, d := range cwds {
+			if filepath.IsAbs(d) {
+				live.paths = append(live.paths, scanSpelling(d))
+			}
 		}
 	}
 	slices.Sort(live.paths)

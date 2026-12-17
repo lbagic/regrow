@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -108,6 +109,17 @@ func numberedFixture(t *testing.T, now time.Time) (root, real, home, config stri
 		transcript := filepath.Join(config, "projects", projDir, r.id+".jsonl")
 		writeText(t, transcript, transcriptLines(filepath.Join(folder, "scratchpad")))
 		setAge(t, transcript, now.Add(-r.chatAge))
+	}
+	// The oldest session left a Go module cache, whose folders are
+	// read-only.
+	modDir := filepath.Join(sdir, "100000000001", "scratchpad", "mod", "pkg@v1")
+	writeFile(t, filepath.Join(modDir, "f.go"), 100)
+	ageTree(t, filepath.Join(sdir, "100000000001"), now.Add(-96*time.Hour))
+	for _, d := range []string{modDir, filepath.Dir(modDir)} {
+		if err := os.Chmod(d, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(d, 0o755) })
 	}
 	// The fresh session wrote into its scratch an hour ago.
 	fresh := filepath.Join(sdir, "100000000004", "scratchpad", "out.bin")
@@ -290,15 +302,19 @@ func TestNamedScratch(t *testing.T) {
 	pad := (1 << 20) - len(first) - 10
 	body := first + strings.Repeat("x", pad) + "\n" + transcriptLines(want[1], want[0])
 	writeText(t, path, body)
-	got, err := namedScratch(context.Background(), path)
+	got, err := namedScratch(context.Background(), path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("named = %v, want %v", got, want)
 	}
+	chunks := 0
+	if _, err := namedScratch(context.Background(), path, func() { chunks++ }); err != nil || chunks < 2 {
+		t.Errorf("progress ran %d times over a file of two chunks, err %v: a long read must not look stalled", chunks, err)
+	}
 	writeText(t, path, `{"attachment":{"scratchpadDirectory":"/r/s/1\u002fscratchpad"}}`+"\n")
-	if _, err := namedScratch(context.Background(), path); err == nil {
+	if _, err := namedScratch(context.Background(), path, nil); err == nil {
 		t.Error("an escaped scratch path was read as plain")
 	}
 }
@@ -421,5 +437,29 @@ func TestAgentScratchPruneStopsAtTheTarget(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("free %d, target %d: planned %v, want %v", tc.free, tc.target, got, tc.want)
 		}
+	}
+}
+
+// Any process working in a scratch folder keeps it, not only a
+// registered session; a working-folder listing that fails offers
+// nothing.
+func TestClaudeLivenessCountsEveryWorkingFolder(t *testing.T) {
+	host := claudeHost{
+		procs: func(context.Context) (map[int]process, error) { return map[int]process{}, nil },
+		lines: func(context.Context, []int) (map[int]string, error) { return nil, nil },
+		cwds: func(context.Context) ([]string, error) {
+			return []string{"/tmp/claude-1000/s/100000000001/scratchpad/site", "relative"}, nil
+		},
+	}
+	live, err := claudeLiveness(context.Background(), testWalker(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !live.inside(scanSpelling("/tmp/claude-1000/s/100000000001")) || live.inside("/tmp/claude-1000/s/100000000002") {
+		t.Errorf("paths %v: want the dev server's folder to keep its scratch, and only it", live.paths)
+	}
+	host.cwds = func(context.Context) ([]string, error) { return nil, errors.New("lsof failed") }
+	if _, err := claudeLiveness(context.Background(), testWalker(), host); err == nil {
+		t.Error("a failed working-folder listing must leave every session kept")
 	}
 }

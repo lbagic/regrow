@@ -133,7 +133,7 @@ func scratchPreviewLines(r engine.Rule, p autopilot.Preview) []string {
 	s := p.Survey
 	lines := []string{
 		r.Title,
-		fmt.Sprintf("  now     %s in %d ended sessions", tui.HumanBytes(s.CacheBytes), s.CacheFiles),
+		fmt.Sprintf("  now     %s in %d folders of ended sessions", tui.HumanBytes(s.CacheBytes), s.CacheFiles),
 		fmt.Sprintf("  policy  keep every session that runs, or whose transcript or scratch changed in the last %s; delete the rest, oldest first", r.Prune.MinAge),
 	}
 	if len(p.Plan.Actions) == 0 {

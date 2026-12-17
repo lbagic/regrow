@@ -185,16 +185,16 @@ Package caches, build caches and build output of developer tools, and what codin
 
 **Agent session scratch (ended sessions)** · caution · [`rules/agent-scratch.yaml`](../rules/agent-scratch.yaml)
 
-- **Looks at:** Claude Code's session scratch folders, `/private/tmp/claude-<uid>/s/<number>/`, and its session folders `/private/tmp/claude-<uid>/<project>/<session-id>/` (task output, and the scratch of older releases). A numbered folder belongs to the sessions whose transcripts name it as their scratch. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`) and its transcripts (`~/.claude*/projects/`).
+- **Looks at:** Claude Code's session scratch folders, `/private/tmp/claude-<uid>/s/<number>/`, and its session folders `/private/tmp/claude-<uid>/<project>/<session-id>/` (task output, and the scratch of older releases). A numbered folder belongs to the sessions whose transcripts name it as their scratch. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`), the working folders of your processes (`lsof`) and its transcripts (`~/.claude*/projects/`).
 - **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow judges the session again, and leaves the folder in place if the session is kept now or regrow cannot tell.
 - **Keeps:**
   - A session a running `claude` process is registered for, or was started with (`--resume`, `-r`, `--session-id`).
-  - A session whose scratch holds the working folder of a running, registered `claude` session, or the program of a running process started by its full path (another process working in the scratch, a dev server say, does not keep it).
+  - A session whose scratch holds the working folder of any of your running processes (`lsof`), or the program of a running process started by its full path.
   - A session whose transcript or scratch changed in the last 24 hours, or since an unregistered `claude` process that a session started began running.
   - A session whose scratch holds a git worktree, or a repository with a worktree elsewhere.
   - A numbered folder no transcript names, and every numbered folder when a transcript written since the oldest of them could not be read.
   - A session whose transcript or scratch could not be read in full, and every session when a project folder under the scratch root cannot be read.
-  - Everything, when regrow cannot tell which sessions are running (`ps` or a registry it cannot read): the rule then shows an error and offers nothing.
+  - Everything, when regrow cannot tell which sessions are running (`ps`, `lsof` or a registry it cannot read): the rule then shows an error and offers nothing.
   - Kept sessions are listed, with the reason, under `agent-scratch-kept`.
 - **Comes back:** Not regenerated — scratch is what an agent wrote while it worked; new sessions start with an empty one. A reboot empties it anyway. Cost: an ended session's intermediate files; nothing for new sessions.
 - **Prune:** `regrow prune agent-scratch --yes` deletes the scratch of every session this rule offers, those that ended and went unchanged for 24h, directly, since a move to the Trash frees nothing on the same disk. Autotrim, once you turn it on, does the same while free space is low, oldest session first, and stops when free space is back at its target. Each folder is judged again right before it goes. No Trash and no undo.

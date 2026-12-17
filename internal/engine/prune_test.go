@@ -450,7 +450,9 @@ func TestGlobEscape(t *testing.T) {
 	}
 }
 
-func TestPruneRuleBytesFreeNowInTheLedger(t *testing.T) {
+// The ledger counts a rule by what clean does with it; a prune policy,
+// which only autotrim and `regrow prune` run, does not move its bytes.
+func TestPruneRuleBytesFollowTheirCleanAction(t *testing.T) {
 	withCommand := pruneRule()
 	pruneOnly := pruneRule()
 	pruneOnly.ID, pruneOnly.NativeCommand = "prune-only", nil
@@ -458,8 +460,8 @@ func TestPruneRuleBytesFreeNowInTheLedger(t *testing.T) {
 		{Rule: withCommand, Items: []Item{{Path: "/u/a", Bytes: 3}}},
 		{Rule: pruneOnly, Items: []Item{{Path: "/u/b", Bytes: 4}}},
 	})
-	if led.Totals.FreesNow != 7 || led.Totals.AfterTrash != 0 {
-		t.Errorf("a rule with a prune policy frees now, got %+v", led.Totals)
+	if led.Totals.FreesNow != 3 || led.Totals.AfterTrash != 4 {
+		t.Errorf("want the steward command's bytes free now and the Trash move's after the Trash, got %+v", led.Totals)
 	}
 }
 
@@ -593,5 +595,27 @@ func TestScratchPlanRefusesWithoutAScanAndGuardsPaths(t *testing.T) {
 	}
 	if len(plan.Actions) != 1 || plan.Actions[0].Path != "/private/tmp/claude-1000/s/2" || len(plan.Skipped) != 1 || survey.CacheFiles != 3 {
 		t.Errorf("plan %+v, survey %+v: want $HOME refused by the guard, the partial item left out", plan, survey)
+	}
+}
+
+// A scan counts agent-scratch where its clean puts it: in the Trash.
+// Its prune frees space at once, but only autotrim and `regrow prune`
+// run that.
+func TestAgentScratchBucketIsItsCleanAction(t *testing.T) {
+	catalog, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range catalog {
+		switch r.ID {
+		case RuleAgentScratch:
+			if got := Bucket(r); got != BucketAfterTrash {
+				t.Errorf("agent-scratch bucket = %s, want %s", got, BucketAfterTrash)
+			}
+		case RuleGoBuildCache:
+			if got := Bucket(r); got != BucketFreesNow {
+				t.Errorf("go-build-cache bucket = %s, want %s", got, BucketFreesNow)
+			}
+		}
 	}
 }

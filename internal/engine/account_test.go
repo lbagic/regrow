@@ -84,7 +84,8 @@ func TestBucketNamesTheTotalARuleCountsIn(t *testing.T) {
 		want string
 	}{
 		{nativeRule("steward"), BucketFreesNow},
-		{Rule{ID: "pruned", Risk: RiskSafe, Prune: &Prune{}}, BucketFreesNow},
+		// A prune policy is autotrim's; a scan counts what clean does.
+		{Rule{ID: "pruned", Risk: RiskSafe, Prune: &Prune{}}, BucketAfterTrash},
 		{trashRule("trashed"), BucketAfterTrash},
 		{volumeRule("volumes"), BucketExported},
 		{Rule{ID: "volumes-kept", Risk: RiskSurfaceOnly, NativeCommand: Argv{"docker", "volume", "rm", "{arg}"}, PreAction: PreActionVolumeExport}, BucketShownOnly},

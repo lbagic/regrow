@@ -74,7 +74,7 @@ func newScratchHarness(t *testing.T) *scratchHarness {
 	}
 	goRun := h.ap.RunNative
 	h.ap.RunNative = func(ctx context.Context, argv []string) error {
-		if len(argv) == 4 && argv[0] == "/bin/rm" && strings.HasPrefix(argv[3], h.root+"/") {
+		if len(argv) == 5 && slices.Equal(argv[:4], engine.ScratchCommand("")[:4]) && strings.HasPrefix(argv[4], h.root+"/") {
 			h.ran = append(h.ran, argv)
 			return exec.Command(argv[0], argv[1:]...).Run()
 		}

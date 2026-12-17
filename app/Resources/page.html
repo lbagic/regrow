@@ -1290,7 +1290,7 @@ function drawStats() {
   const failed = runs.filter((r) => r.failed).length, prunes = runs.filter((r) => r.prune);
   const lead = runs.length
     ? h`<section class="lead"><h2>regrow has freed ${human(freed)} on this Mac since ${day(time(runs[0].start))}.</h2>
-      <p class="say">In ${num(runs.length, 'run')}${failed ? `, ${failed} with an action that failed` : ''}.${prunes.length ? ` ${num(prunes.length, 'prune')} of the Go build cache freed ${human(sumOf(prunes, 'frees_now'))} of it.` : ''}</p></section>`
+      <p class="say">In ${num(runs.length, 'run')}${failed ? `, ${failed} with an action that failed` : ''}.${prunes.length ? ` ${num(prunes.length, 'prune')} freed ${human(sumOf(prunes, 'frees_now'))} of it.` : ''}</p></section>`
     : h`<section class="lead"><h2>Nothing has run on this Mac yet.</h2><p class="say">What a run frees shows here once one has run, from this window or from <span class="mono">${cli()} clean</span> in Terminal.</p></section>`;
   const totals = [['frees_now', freed, 'freed as commands ran'], ['after_trash', trash, 'moved to the Trash, free once it is emptied'], ['exported', exported, 'kept as docker volume tarballs']].filter(([k, n]) => k === 'frees_now' || n > 0);
   const most = Math.max(1, ...totals.map(([, n]) => n));
@@ -1307,7 +1307,7 @@ function drawStats() {
     ${top.length ? section('By rule', top.length < rules.length ? `the ${top.length} largest of ${rules.length}` : num(rules.length, 'rule'), h`<span class="scale">A full bar is ${human(scale)}</span>`,
       top.map(([id, n]) => h`<div class="entry plain small" data-rule="${id}"><div class="text"><h4>${ruleTitle(id)}</h4></div><div class="side">${bar(n, 'ruled', scale)}<b>${size(n)}</b></div></div>`)) : ''}
     ${runs.length ? section('Runs', num(runs.length, 'run') + ', the latest first', '', runs.slice().reverse().map((r) => h`<div class="run" data-run="${r.id}"><span class="when">${stamp(time(r.start))}</span>
-      <div class="text"><h4>${r.prune ? 'Go build cache prune' : num(r.done + r.failed, 'action')}${r.failed ? h`<span class="tag bad">${r.failed} failed</span>` : ''}${r.undone ? h`<span class="tag">${r.undone} put back</span>` : ''}</h4>
+      <div class="text"><h4>${r.prune ? (Object.keys(r.rules || {}).length === 1 ? ruleTitle(Object.keys(r.rules)[0]) + ' prune' : 'Prune') : num(r.done + r.failed, 'action')}${r.failed ? h`<span class="tag bad">${r.failed} failed</span>` : ''}${r.undone ? h`<span class="tag">${r.undone} put back</span>` : ''}</h4>
         ${r.restorable ? h`<p>${num(r.restorable, 'move')} can still be put back: <span class="mono">${cli()} undo ${r.id}</span>${copy(cli() + ' undo ' + r.id, 'command')}</p>` : ''}</div>
       <div class="side">${split(r, runScale)}<b>${size(sizeOfRun(r))}</b></div></div>`)) : ''}`;
 }
@@ -1366,8 +1366,8 @@ function drawRules() {
   if (rs.failed) return h`<section class="lead"><h2>The rules could not be read.</h2><p class="err mono">${rs.failed}</p></section>`;
   const all = rs.catalog, running = all.filter((r) => r.runs).length, beta = all.filter((r) => r.beta).length;
   const betaOn = rs.beta || rs.beta_flag, at = S.settings && typeof S.settings.autotrim === 'boolean' ? S.settings.autotrim : null;
-  const goBuild = all.find((r) => r.id === 'go-build-cache');
-  const trims = !at || !goBuild || goBuild.runs ? '' : goBuild.off ? ' The Go build cache rule is off below, so it prunes nothing.' : rs.error ? ' Until the config file loads, it prunes nothing.' : '';
+  const pruned = all.filter((r) => r.id === 'go-build-cache' || r.id === 'agent-scratch');
+  const trims = !at || !pruned.length || pruned.some((r) => r.runs) ? '' : pruned.every((r) => r.off) ? ' The rules it prunes are off below, so it prunes nothing.' : rs.error ? ' Until the config file loads, it prunes nothing.' : '';
   const cats = [...new Set(all.map((r) => r.category))];
   const counts = { all: all.length, on: running, off: all.filter((r) => r.off).length, beta };
   return h`<section class="lead"><h2>${running} of ${num(all.length, 'rule')} run.</h2>

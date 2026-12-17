@@ -105,7 +105,7 @@ func (a *agentSessions) owners(ctx context.Context, live liveness, numbered stri
 				if !since.IsZero() && fi.ModTime().Before(since) {
 					continue
 				}
-				named, err := bounded(ctx, w, path, func() ([]string, error) { return namedScratch(ctx, path) })
+				named, err := bounded(ctx, w, path, func() ([]string, error) { return namedScratch(ctx, path, w.progressed) })
 				if err != nil {
 					if ctx.Err() != nil {
 						return out
@@ -154,8 +154,9 @@ var errEscapedScratch = errors.New("a scratch path in the transcript is escaped"
 
 // namedScratch streams a transcript and returns every distinct path its
 // scratchKey fields name. Transcripts run to hundreds of megabytes with
-// lines of megabytes, so it reads in chunks rather than lines.
-func namedScratch(ctx context.Context, path string) ([]string, error) {
+// lines of megabytes, so it reads in chunks rather than lines. progress
+// runs after each chunk: a long read is not a stalled one.
+func namedScratch(ctx context.Context, path string, progress func()) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -171,6 +172,9 @@ func namedScratch(ctx context.Context, path string) ([]string, error) {
 			return nil, err
 		}
 		n, rerr := f.Read(chunk)
+		if progress != nil {
+			progress()
+		}
 		data := append(carry, chunk[:n]...)
 		carry = nil
 		eof := errors.Is(rerr, io.EOF)

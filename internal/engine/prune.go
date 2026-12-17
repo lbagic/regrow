@@ -276,13 +276,18 @@ func PrunePlan(ctx context.Context, host Host, r Rule, req PruneRequest) (Plan, 
 	}}}, survey, nil
 }
 
-// rmBin is absolute for the reason findBin is.
-const rmBin = "/bin/rm"
+// scratchScript makes the folder's own directories writable, then
+// deletes it: rm cannot empty a read-only directory, such as a Go module
+// cache's, and the half-deleted folder would read as changed and be
+// kept a day, then fail again. -P follows no symlink, the folder itself
+// included, and rm removes a symlink without following it. A chmod that
+// fails (a file of another user's) leaves rm to say what stayed.
+const scratchScript = `/bin/chmod -R -P u+w "$1"; exec /bin/rm -rf -- "$1"`
 
-// ScratchCommand deletes one session's scratch folder. rm -r removes a
-// symlink inside it and never follows one.
+// ScratchCommand deletes one session's scratch folder; the path is $1,
+// never part of the script.
 func ScratchCommand(path string) []string {
-	return []string{rmBin, "-rf", "--", path}
+	return []string{"/bin/sh", "-c", scratchScript, "regrow-scratch", path}
 }
 
 // scratchPlan plans one direct delete per ended session, oldest first
