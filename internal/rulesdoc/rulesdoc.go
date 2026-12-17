@@ -51,7 +51,7 @@ func GroupName(category string) (string, bool) {
 var preActions = map[string]string{
 	engine.PreActionVolumeExport:               "regrow exports the volume to a tarball in regrow staging, and leaves the volume in place if the export fails. That tarball is the only way back. A volume bigger than the export cap is never offered.",
 	engine.PreActionAgentScratchRecheck:        "regrow judges the session again, and leaves the folder in place if the session is kept now or regrow cannot tell.",
-	engine.PreActionWorktreeRecheck:            "regrow checks the worktree again, and leaves it in place if it is no longer clean or its HEAD is detached at a commit no branch holds. git itself refuses a worktree with modified or untracked files.",
+	engine.PreActionWorktreeRecheck:            "regrow checks the worktree again, and leaves it in place if it is no longer clean or its HEAD is detached at a commit no branch holds. git itself refuses a worktree with modified or untracked files, Finder's `.DS_Store` files aside.",
 	engine.PreActionBuildOutputRecheck:         "regrow judges the folder again, as the scan did, and leaves it in place if any reason to keep it holds now.",
 	engine.PreActionNpxRecheck:                 "regrow judges the folder again, as the scan did, and leaves it in place if any reason to keep it holds now or your processes cannot be listed.",
 	engine.PreActionDownloadedInstallerRecheck: "regrow judges the download against the installed apps again, as the scan did, and leaves it in place if any reason to keep it holds now.",
@@ -59,7 +59,7 @@ var preActions = map[string]string{
 	engine.PreActionSupersededBuildRecheck:     "regrow judges the build again, as the scan did, and leaves it in place if any reason to keep it holds now or the build in use cannot be told.",
 	engine.PreActionDockerUpdateRecheck:        "regrow judges the download again, as the scan did, and leaves it in place if any reason to keep it holds now.",
 	engine.PreActionCaskRecordRecheck:          "regrow asks brew about the cask again and leaves it installed unless its app is still gone and its uninstall still only quits the app and asks for no password.",
-	engine.PreActionRunningRecheck:             "regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs, your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.",
+	engine.PreActionRunningRecheck:             "regrow reads your running processes again, as the scan did, and leaves the item in place while what keeps it runs (for a rule that guards projects, also while the item's project is in use), your processes cannot be listed, the rule is not in the catalog regrow runs, or, for a rule that names apps, a running app's `Info.plist` cannot be read.",
 	engine.PreActionHoldRecheck:                "regrow runs the rule's hold check again, as the scan did, and leaves everything in place while it holds or cannot be read.",
 	engine.PreActionAppLeftoverRecheck:         "regrow judges the folder and the other folders of its maker again, as the scan did, and leaves it in place unless it is still offered: an app installed since, a change, or anything pointing into one of them keeps it, and so does a source that cannot be read.",
 }
@@ -330,6 +330,12 @@ func guardKeeps(r engine.Rule) []string {
 	}
 	if u.Inside {
 		lines = append(lines, "an item one of your running processes works in, names on its command line, or executes or maps a file from, the item spelled as the rule spells it or as links resolve it", "an item whose path `lsof` and `ps` would print escaped, or whose real path cannot be read")
+	}
+	if u.ProjectIdle != 0 {
+		lines = append(lines,
+			"an item whose project one of your running processes works in or names on its command line; the project is the nearest folder above the item that holds `.git`, no higher than the root it was found under, or else the folder that holds the item",
+			fmt.Sprintf("an item whose project changed in the last %s: a file outside `node_modules` and `.git`, a `node_modules` folder's own time (an install), or git moving the project's HEAD", u.ProjectIdle),
+			"an item whose project cannot be read in full, or whose project's path `lsof` and `ps` would print escaped")
 	}
 	return append(lines, "everything when your running processes cannot be listed (`lsof`, `ps`): the rule shows an error")
 }

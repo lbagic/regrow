@@ -1094,7 +1094,7 @@ func TestNodeModulesInsideBuildOutputIsPlannedOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	modules := (&Scanner{Host: f.b.host, fs: f.b.w}).Scan(ctx, []engine.Rule{catalogRule(t, "node-modules-dirs")})
+	modules := (&Scanner{Host: f.b.host, fs: f.b.w, running: nothingRunning}).Scan(ctx, []engine.Rule{catalogRule(t, "node-modules-dirs")})
 	findings := []engine.Finding{{Rule: catalogRule(t, "build-output"), Items: outputs}, modules[0]}
 	for i := range findings {
 		findings[i].FillItemKeys(f.home)
