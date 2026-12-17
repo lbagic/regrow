@@ -234,15 +234,15 @@ func (s *runningSet) projectOf(ctx context.Context, host engine.Host, r engine.R
 }
 
 // projectInUse says why a project is in use, or "" when it is not: a
-// process of the owner's works in it or names it, git moved its HEAD,
+// process of the owner's works in it, names it, or executes or maps a
+// file from it, git moved its HEAD,
 // or a file in it outside node_modules and .git changed, within idle.
 // What cannot be read counts as in use.
 func (s *runningSet) projectInUse(ctx context.Context, project string, idle time.Duration) (string, error) {
-	if escapedByTools(project) {
-		return "the path of its project " + project + " holds a character the process list escapes", nil
-	}
-	if s.procs.workIn(project) {
-		return "a running process works in its project " + project, nil
+	// ps and lsof print a process's folder by its real path; inside
+	// matches the project as the walk spells it and as links resolve it.
+	if why, err := s.inside(ctx, project); err != nil || why != "" {
+		return "its project " + project + ": " + why, err
 	}
 	now := time.Now()
 	if s.now != nil {

@@ -25,8 +25,8 @@ import (
 // no commit, checkout or file change touched it for a week; and `git
 // status --ignored` shows nothing but whole ignored build directories
 // and Finder's .DS_Store files, with no tracked file hidden from
-// status. The rule removes it with `git worktree remove`, run with an
-// excludes file that names .DS_Store alone, which keeps the branch,
+// status. The rule removes it with `git worktree remove`, run with the
+// user's excludes plus .DS_Store, which keeps the branch,
 // refuses a worktree with modified or untracked files, and deletes the
 // ignored build output with the checkout. It does not refuse a new
 // ignored file, an edit hidden from status, or a detached HEAD that no
@@ -50,6 +50,19 @@ const (
 // gitCallTimeout bounds one git call; a worktree or a build folder
 // whose call times out is not offered.
 var gitCallTimeout = 30 * time.Second
+
+// ghCallTimeout bounds one gh call and ghPassBudget all of one pass's:
+// gh asks the network, and the pass shares the query deadline with
+// the walks. Past either, the worktrees left count as not merged.
+var (
+	ghCallTimeout = 10 * time.Second
+	ghPassBudget  = 30 * time.Second
+)
+
+// ghBudget is what one pass may still spend on gh. A call that times
+// out spends the rest: the network is down or hangs, and every later
+// call would wait as long.
+type ghBudget struct{ left time.Duration }
 
 // worktreeBuildDirs are the ignored directories a finished worktree
 // may still hold: build output and dependencies its tools regenerate.
@@ -167,6 +180,7 @@ func judgeAllWorktrees(ctx context.Context, w *walker, host engine.Host, roots [
 	}
 	seenCommon := map[string]bool{}
 	seenMain := map[string]bool{}
+	gh := &ghBudget{left: ghPassBudget}
 	for _, repo := range repos {
 		if err := ctx.Err(); err != nil {
 			return offered, forgotten, err
@@ -186,7 +200,7 @@ func judgeAllWorktrees(ctx context.Context, w *walker, host engine.Host, roots [
 			continue // not a repository git can read, or no linked worktree
 		}
 		seenMain[wts[0].path] = true
-		o, f, err := judgeWorktrees(ctx, w, wts[0].path, wts[1:], now)
+		o, f, err := judgeWorktrees(ctx, w, wts[0].path, wts[1:], now, gh)
 		offered = append(offered, o...)
 		forgotten = append(forgotten, f...)
 		if err != nil {
@@ -207,7 +221,7 @@ func judgeAllWorktrees(ctx context.Context, w *walker, host engine.Host, roots [
 // worktree it does not offer is forgotten when it holds unmerged work,
 // commits or changes, and nothing touched it for worktreeForgotten.
 // The only error is ctx's.
-func judgeWorktrees(ctx context.Context, w *walker, mainPath string, linked []worktree, now time.Time) (offered, forgotten []engine.Item, err error) {
+func judgeWorktrees(ctx context.Context, w *walker, mainPath string, linked []worktree, now time.Time, gh *ghBudget) (offered, forgotten []engine.Item, err error) {
 	refs, err := readRefs(ctx, mainPath)
 	if err != nil {
 		return nil, nil, ctx.Err()
@@ -240,7 +254,7 @@ func judgeWorktrees(ctx context.Context, w *walker, mainPath string, linked []wo
 	if err != nil {
 		return nil, nil, ctx.Err()
 	}
-	pr := prLookup{dir: mainPath, refs: refs, bases: bases}
+	pr := prLookup{dir: mainPath, refs: refs, bases: bases, budget: gh}
 
 	for _, wt := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -357,9 +371,10 @@ func commitDate(ctx context.Context, dir string) (time.Time, bool) {
 // tracks it, so its upstream is never gone. One repository's lookups
 // share its GitHub name, read once.
 type prLookup struct {
-	dir   string
-	refs  repoRefs
-	bases []string
+	dir    string
+	refs   repoRefs
+	bases  []string
+	budget *ghBudget
 
 	repo     string
 	repoRead bool
@@ -393,7 +408,16 @@ func (p *prLookup) merged(ctx context.Context, wt worktree) (int, bool) {
 		names = append(names, up)
 	}
 	for _, name := range names {
-		prs, err := ghMergedPRs(ctx, p.repo, name)
+		if p.budget.left <= 0 {
+			return 0, false
+		}
+		timeout := min(ghCallTimeout, p.budget.left)
+		start := time.Now()
+		prs, err := ghMergedPRs(ctx, p.repo, name, timeout)
+		p.budget.left -= time.Since(start)
+		if errors.Is(err, context.DeadlineExceeded) {
+			p.budget.left = 0
+		}
 		if err != nil {
 			return 0, false
 		}
@@ -434,19 +458,23 @@ func githubRepo(url string) string {
 }
 
 // ghMergedPRs lists the merged pull requests of repo whose head branch
-// is branch. Any failure, gh missing included, is an error.
-func ghMergedPRs(ctx context.Context, repo, branch string) ([]mergedPR, error) {
+// is branch. Any failure, gh missing included, is an error; one that
+// ran out of timeout wraps context.DeadlineExceeded.
+func ghMergedPRs(ctx context.Context, repo, branch string, timeout time.Duration) ([]mergedPR, error) {
 	path, err := exec.LookPath("gh")
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, gitCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "pr", "list", "-R", repo, "--head", branch, "--state", "merged",
 		"--json", "number,headRefOid,baseRefName", "--limit", "100")
 	cmd.WaitDelay = toolWaitDelay
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1")
 	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("gh pr list: %w", ctx.Err())
+	}
 	if err != nil {
 		return nil, fmt.Errorf("gh pr list: %w", err)
 	}

@@ -129,7 +129,7 @@ func TestNodeModulesProjectInUse(t *testing.T) {
 		}
 		started := processes{cwds: []string{filepath.Join(p.ws, "idle", "src")}}
 		err := recheckRunningOn(context.Background(), host, r, idle, read(started))
-		if err == nil || !strings.Contains(err.Error(), "works in its project") {
+		if err == nil || !strings.Contains(err.Error(), "a running process works in it") {
 			t.Fatalf("recheck after a process started in the project = %v, want a refusal", err)
 		}
 		touch(t, filepath.Join(p.ws, "idle", "src", "new.js"))
@@ -138,6 +138,27 @@ func TestNodeModulesProjectInUse(t *testing.T) {
 			t.Fatalf("recheck after a file changed = %v, want a refusal", err)
 		}
 	})
+}
+
+// TestNodeModulesUnderLinkedRoot: ps and lsof print a process's folder
+// by its real path, so a root reached through a link must still match
+// the process working in its project.
+func TestNodeModulesUnderLinkedRoot(t *testing.T) {
+	p := newProjectFixture(t)
+	real := filepath.Join(p.home, "real-workspace")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, p.ws); err != nil {
+		t.Fatal(err)
+	}
+	nm := p.project(t, "app", "", true)
+	if got, _ := p.scan(t, processes{}); !reflect.DeepEqual(got, []string{nm}) {
+		t.Fatalf("idle project under a linked root: offered %v, want %s", got, nm)
+	}
+	if got, _ := p.scan(t, processes{cwds: []string{filepath.Join(real, "app", "src")}}); len(got) != 0 {
+		t.Fatalf("offered %v while a process works in the project's real path", got)
+	}
 }
 
 // TestProjectIdleNeedsDiscover: the project search is bounded by the

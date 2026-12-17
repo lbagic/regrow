@@ -64,7 +64,7 @@ func commitFile(t *testing.T, dir, name, content string) {
 // the test that runs it never takes it from the catalog.
 func removeWorktreeArgv(path string) []string {
 	return []string{"/bin/sh", "-c",
-		`f=$(mktemp) || exit; printf '%s\n' .DS_Store >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s`,
+		`f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s`,
 		"sh", path}
 }
 
@@ -125,6 +125,10 @@ func newWorktreeFixture(t *testing.T) worktreeFixture {
 	}
 	fakeGH(t, root)
 	f.gh = filepath.Join(root, "gh")
+	// The user's own ignore file, at git's default place, ignores
+	// target/; the repository does not.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	writeText(t, filepath.Join(root, "config", "git", "ignore"), "target/\n")
 	runGit(t, f.app, "init", "-q", "-b", "main")
 	runGit(t, f.app, "remote", "add", "origin", "git@github.com:example/app.git")
 	// node_modules without a slash ignores a link of that name too.
@@ -187,6 +191,11 @@ func newWorktreeFixture(t *testing.T) worktreeFixture {
 	tracking("pr-older-head", "main")
 	f.answerPR(t, "pr-older-head", 14, runGit(t, f.app, "rev-parse", "main"), "main")
 	f.answerPR(t, "pr-other-base", 15, tracking("pr-other-base", "main"), "release")
+
+	// Qualifies: its build output is ignored by the user's ignore file
+	// alone, which the removal must read too.
+	p = branch("global-ignored")
+	touch(t, filepath.Join(p, "target", "out.o"))
 
 	// Qualifies: its node_modules is a link to the main checkout's.
 	shared := filepath.Join(f.app, "node_modules")
@@ -375,6 +384,7 @@ func TestScanWorktrees(t *testing.T) {
 			f.wt["pr-renamed"]:       "pr-renamed (PR #13 merged)",
 			f.wt["ds-store"]:         "ds-store (merged)",
 			f.wt["linked-modules"]:   "linked-modules (merged)",
+			f.wt["global-ignored"]:   "global-ignored (merged)",
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("items = %v\nwant %v", got, want)
@@ -442,6 +452,39 @@ func TestWorktreeMergedOnGitHub(t *testing.T) {
 	t.Setenv("PATH", only)
 	if got := offered(); got[f.wt["pr-merged"]] || got[f.wt["pr-renamed"]] || !got[f.wt["merged"]] {
 		t.Fatalf("with no gh, want no PR-merged worktree and the rest as before, got %v", got)
+	}
+}
+
+// TestSlowGHSpendsItsBudget: gh hanging costs one call's timeout, after
+// which no worktree waits on it: they count as not merged, and the
+// pass still answers in time with what ancestry says.
+func TestSlowGHSpendsItsBudget(t *testing.T) {
+	f := newWorktreeFixture(t)
+	writeText(t, filepath.Join(f.gh, "gh"), "#!/bin/sh\necho \"$*\" >>\"$(dirname \"$0\")/calls\"\nexec sleep 30\n")
+	oldCall, oldPass := ghCallTimeout, ghPassBudget
+	ghCallTimeout, ghPassBudget = time.Second, 10*time.Second
+	t.Cleanup(func() { ghCallTimeout, ghPassBudget = oldCall, oldPass })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	host := engine.Host{OS: "darwin", Home: f.home}
+	offered, _, err := judgeAllWorktrees(ctx, testWalker(), host, []string{"~/workspace", f.scratchLink}, f.now)
+	if err != nil {
+		t.Fatalf("a hanging gh turned the pass into an error: %v", err)
+	}
+	got := map[string]bool{}
+	for _, it := range offered {
+		got[it.Path] = true
+	}
+	if !got[f.wt["merged"]] || got[f.wt["pr-merged"]] {
+		t.Fatalf("want ancestry-merged offered and PR-merged not, got %v", got)
+	}
+	calls, err := os.ReadFile(filepath.Join(f.gh, "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(calls), "\n"); n != 1 {
+		t.Fatalf("gh was called %d times; after one timed out it must not be asked again", n)
 	}
 }
 
@@ -579,6 +622,10 @@ func TestWorktreeRemoveAndRecheck(t *testing.T) {
 	if _, err := os.Lstat(f.wt["ds-store"]); !os.IsNotExist(err) {
 		t.Fatalf("worktree with .DS_Store files still there (err %v)", err)
 	}
+	if err := run(f.wt["global-ignored"]); err != nil {
+		t.Fatalf("remove a worktree whose build output the user's ignore file ignores: %v", err)
+	}
+
 	// A linked node_modules goes as a link; what it points at stays.
 	if err := run(f.wt["linked-modules"]); err != nil {
 		t.Fatalf("remove a worktree with a linked node_modules: %v", err)
