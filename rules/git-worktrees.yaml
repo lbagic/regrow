@@ -9,8 +9,9 @@
 # status. The main worktree, and one that has a base branch checked
 # out, are never offered. Each worktree is its own item, keyed by its
 # path ({arg} would make a repository one item). The removal runs with
-# a temporary excludes file, the user's own (core.excludesFile, else
-# git's default ignore file) plus .DS_Store, so git deletes Finder's
+# a temporary excludes file, the user's own (core.excludesFile, a
+# relative one read from the worktree as git reads it, else git's
+# default ignore file) plus .DS_Store, so git deletes Finder's
 # files with the worktree, ignores what the scan saw ignored, and still
 # refuses any other untracked or modified file.
 id: git-worktrees
@@ -21,7 +22,7 @@ tool_query: git-worktrees
 native_command:
   - /bin/sh
   - -c
-  - 'f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s'
+  - 'f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; case $g in /*) ;; *) g="$1/$g";; esac; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s'
   - sh
   - "{path}"
 pre_action: worktree-recheck

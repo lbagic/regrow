@@ -64,7 +64,7 @@ func commitFile(t *testing.T, dir, name, content string) {
 // the test that runs it never takes it from the catalog.
 func removeWorktreeArgv(path string) []string {
 	return []string{"/bin/sh", "-c",
-		`f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s`,
+		`f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; case $g in /*) ;; *) g="$1/$g";; esac; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s`,
 		"sh", path}
 }
 
@@ -588,9 +588,12 @@ func TestWorktreeRuleCommand(t *testing.T) {
 func TestWorktreeRemoveAndRecheck(t *testing.T) {
 	f := newWorktreeFixture(t)
 	ctx := context.Background()
+	elsewhere := t.TempDir()
 	run := func(path string) error {
 		argv := removeWorktreeArgv(path)
-		return exec.Command(argv[0], argv[1:]...).Run()
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir = elsewhere // regrow runs it from wherever it was started
+		return cmd.Run()
 	}
 
 	if err := CheckWorktreeClean(ctx, f.wt["merged"]); err != nil {
@@ -625,6 +628,32 @@ func TestWorktreeRemoveAndRecheck(t *testing.T) {
 	if err := run(f.wt["global-ignored"]); err != nil {
 		t.Fatalf("remove a worktree whose build output the user's ignore file ignores: %v", err)
 	}
+	// A relative core.excludesFile is read from the worktree, as git
+	// reads it, never from the folder regrow runs in.
+	scratch := f.wt["scratch"]
+	writeText(t, filepath.Join(scratch, ".localignore"), ".localignore\nbuild-cache/\n")
+	touch(t, filepath.Join(scratch, "build-cache", "x"))
+	runGit(t, f.app, "config", "core.excludesFile", ".localignore")
+	// A file of that name where regrow runs must not ignore a note
+	// written into the worktree after the recheck.
+	writeText(t, filepath.Join(elsewhere, ".localignore"), "*\n")
+	touch(t, filepath.Join(scratch, "notes.txt"))
+	if err := run(scratch); err == nil {
+		t.Fatal("removed a worktree with an untracked note, ignored by a file outside it")
+	}
+	if _, err := os.Lstat(filepath.Join(scratch, "notes.txt")); err != nil {
+		t.Fatalf("the note must survive: %v", err)
+	}
+	if err := os.Remove(filepath.Join(elsewhere, ".localignore")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(scratch, "notes.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(scratch); err != nil {
+		t.Fatalf("remove a worktree under a relative core.excludesFile: %v", err)
+	}
+	runGit(t, f.app, "config", "--unset", "core.excludesFile")
 
 	// A linked node_modules goes as a link; what it points at stays.
 	if err := run(f.wt["linked-modules"]); err != nil {

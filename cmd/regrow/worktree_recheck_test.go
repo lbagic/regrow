@@ -61,7 +61,7 @@ func fixtureGit(t *testing.T, dir string, args ...string) {
 // run read of it. Synthetic: these tests never load the catalog.
 var worktreeRule = engine.Rule{
 	ID: "git-worktrees", Title: "Finished git worktrees", Category: "fixture", Risk: engine.RiskCaution,
-	NativeCommand: engine.Argv{"/bin/sh", "-c", `f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s`, "sh", "{path}"},
+	NativeCommand: engine.Argv{"/bin/sh", "-c", `f=$(mktemp) || exit; g=$(git -C "$1" config --path --get core.excludesFile) || g="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"; case $g in /*) ;; *) g="$1/$g";; esac; { if [ -f "$g" ]; then cat "$g" && echo; fi && echo .DS_Store; } >"$f" || { rm -f "$f"; exit 1; }; git -C "$1" -c core.excludesFile="$f" worktree remove "$1"; s=$?; rm -f "$f"; exit $s`, "sh", "{path}"},
 	PreAction:     engine.PreActionWorktreeRecheck,
 }
 
