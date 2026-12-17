@@ -36,6 +36,10 @@ type Journal interface {
 // trash receipt; a Trash move's own receipt replaces it.
 type PreAction func(ctx context.Context, a engine.Action) (*trash.Receipt, error)
 
+// Remover deletes an action's target in process and counts what it
+// deleted, failed or not.
+type Remover func(ctx context.Context, a engine.Action, checked time.Time) (engine.CacheUsage, error)
+
 // Measure counts what an action's command would delete now: the
 // executor runs it before and after a command that deletes directly
 // and journals the difference.
@@ -56,6 +60,9 @@ type Executor struct {
 	// implementations. An action naming an unregistered one fails
 	// instead of deleting uncounted.
 	Measures map[string]Measure
+	// Removers maps the in-process deletes actions name to their
+	// implementations. checked is when the action's pre-action began.
+	Removers map[string]Remover
 	// RunNative executes a native steward command. Nil means real
 	// exec with inherited stdio (sudo can prompt, docker can stream).
 	RunNative func(ctx context.Context, argv []string) error
@@ -169,19 +176,13 @@ func (e *Executor) Execute(ctx context.Context, plan engine.Plan) (Result, error
 			switch {
 			case actErr != nil:
 			case a.Measure != "":
-				pruned, actErr = e.measured(ctx, a, runNative, nil)
+				pruned, actErr = e.measured(ctx, a, runNative)
 			default:
 				actErr = runNative(ctx, a.Command)
 			}
 		case engine.ActionPrune:
-			if a.Measure != "" {
-				// The pre-action runs after the first count, which can
-				// take seconds, so it is the last check before the delete.
-				pruned, actErr = e.measured(ctx, a, runNative, func(ctx context.Context) error {
-					var err error
-					receipt, err = e.runPreAction(ctx, a)
-					return err
-				})
+			if a.Remove != "" {
+				pruned, actErr = e.remove(ctx, a, now)
 				break
 			}
 			if receipt, actErr = e.runPreAction(ctx, a); actErr == nil {
@@ -266,33 +267,42 @@ func (e *Executor) prune(ctx context.Context, a engine.Action, runNative func(co
 	}
 	return measuredRun(ctx, a.Command, "the cache", "pruning", func(ctx context.Context) (engine.CacheUsage, error) {
 		return engine.MeasureCache(ctx, a.Path)
-	}, runNative, nil)
+	}, runNative)
 }
 
 // measured runs a native command that deletes directly and counts what
 // it deleted with the measure the action names.
-func (e *Executor) measured(ctx context.Context, a engine.Action, runNative func(context.Context, []string) error, gate func(context.Context) error) (*oplog.Pruned, error) {
+// remove runs the action's pre-action, then its in-process delete,
+// telling the delete when the pre-action began.
+func (e *Executor) remove(ctx context.Context, a engine.Action, now func() time.Time) (*oplog.Pruned, error) {
+	r := e.Removers[a.Remove]
+	if r == nil {
+		return nil, fmt.Errorf("delete %q is not registered, refusing to run %s", a.Remove, a.RuleID)
+	}
+	checked := now()
+	if _, err := e.runPreAction(ctx, a); err != nil {
+		return nil, err
+	}
+	u, err := r(ctx, a, checked)
+	return &oplog.Pruned{Files: u.Files, Bytes: u.Bytes}, err
+}
+
+func (e *Executor) measured(ctx context.Context, a engine.Action, runNative func(context.Context, []string) error) (*oplog.Pruned, error) {
 	m := e.Measures[a.Measure]
 	if m == nil {
 		return nil, fmt.Errorf("measure %q is not registered, refusing to run %s uncounted", a.Measure, a.RuleID)
 	}
 	return measuredRun(ctx, a.Command, "what it deletes", "deleting", func(ctx context.Context) (engine.CacheUsage, error) {
 		return m(ctx, a)
-	}, runNative, gate)
+	}, runNative)
 }
 
 // measuredRun measures, runs argv and measures again: what it deleted
-// is before minus after. A failed first measure runs nothing, and so
-// does a gate, when given, that refuses after it.
-func measuredRun(ctx context.Context, argv []string, what, verb string, measure func(context.Context) (engine.CacheUsage, error), runNative func(context.Context, []string) error, gate func(context.Context) error) (*oplog.Pruned, error) {
+// is before minus after. A failed first measure runs nothing.
+func measuredRun(ctx context.Context, argv []string, what, verb string, measure func(context.Context) (engine.CacheUsage, error), runNative func(context.Context, []string) error) (*oplog.Pruned, error) {
 	before, err := measure(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("measure %s before %s: %w", what, verb, err)
-	}
-	if gate != nil {
-		if err := gate(ctx); err != nil {
-			return nil, err
-		}
 	}
 	cmdErr := runNative(ctx, argv)
 	// A canceled command has still deleted files; the journal says how many.

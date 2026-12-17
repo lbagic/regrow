@@ -68,7 +68,6 @@ var preActions = map[string]string{
 // the command's.
 var measures = map[string]string{
 	engine.MeasureAerialVideos: "regrow counts the videos in the folder before and after it runs, and the run's journal keeps what it deleted.",
-	engine.MeasureAgentScratch: "regrow counts the files in the session's folder before and after it deletes it, and the run's journal keeps what it deleted.",
 }
 
 // PreActionText is the sentence for a hook, and false when the page has

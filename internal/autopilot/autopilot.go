@@ -42,10 +42,10 @@ type Autopilot struct {
 	RunNative func(context.Context, []string) error
 	// Query runs a rule's tool query (agent-scratch's ended sessions).
 	Query func(context.Context, engine.Rule) ([]engine.Item, error)
-	// PreActions and Measures are the executor's hooks for prune
+	// PreActions and Removers are the executor's hooks for prune
 	// actions that name them.
 	PreActions map[string]executor.PreAction
-	Measures   map[string]executor.Measure
+	Removers   map[string]executor.Remover
 	Now        func() time.Time
 	// Self is this process's pid: it and its ancestors never count as
 	// a running build.
@@ -84,9 +84,9 @@ func New(host engine.Host, catalog []engine.Rule) (*Autopilot, error) {
 				return nil, scanner.RecheckAgentScratch(ctx, a.Path)
 			},
 		},
-		Measures: map[string]executor.Measure{
-			engine.MeasureAgentScratch: func(ctx context.Context, a engine.Action) (engine.CacheUsage, error) {
-				return scanner.MeasureAgentScratch(ctx, a.Path)
+		Removers: map[string]executor.Remover{
+			engine.RemoveAgentScratch: func(ctx context.Context, a engine.Action, checked time.Time) (engine.CacheUsage, error) {
+				return scanner.RemoveAgentScratch(ctx, a.Path, checked)
 			},
 		},
 		Now:    time.Now,
@@ -407,7 +407,7 @@ func (a *Autopilot) prune(ctx context.Context, r engine.Rule, free, target int64
 	// Every Append syncs; nothing is left to lose at close.
 	defer func() { _ = log.Close() }()
 
-	exec := &executor.Executor{Log: log, RunNative: a.RunNative, Now: a.Now, RunID: executor.NewRunID(now), PreActions: a.PreActions, Measures: a.Measures}
+	exec := &executor.Executor{Log: log, RunNative: a.RunNative, Now: a.Now, RunID: executor.NewRunID(now), PreActions: a.PreActions, Removers: a.Removers}
 	out, err := exec.Execute(ctx, plan)
 	if out.Done+out.Failed == 0 {
 		if err == nil {

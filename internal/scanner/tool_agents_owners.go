@@ -4,16 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/lbagic/regrow/internal/engine"
 )
 
 // scratchKey opens the attachment field in which a transcript names its
@@ -215,36 +210,4 @@ func namedScratch(ctx context.Context, path string, progress func()) ([]string, 
 			return nil, rerr
 		}
 	}
-}
-
-// MeasureAgentScratch counts the files and bytes in a session's scratch
-// folder: what agent-scratch's prune deletes. A folder that is gone
-// counts zero.
-func MeasureAgentScratch(ctx context.Context, path string) (engine.CacheUsage, error) {
-	var mu sync.Mutex
-	closed := false
-	var files int
-	u, found, err := defaultWalker.usageSeeing(ctx, path, func(_ string, e fs.DirEntry) {
-		if e.IsDir() {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if !closed {
-			files++
-		}
-	})
-	mu.Lock()
-	closed = true
-	mu.Unlock()
-	if err != nil {
-		return engine.CacheUsage{}, err
-	}
-	if !found {
-		return engine.CacheUsage{}, nil
-	}
-	if u.Partial {
-		return engine.CacheUsage{}, fmt.Errorf("%s could not be read in full", path)
-	}
-	return engine.CacheUsage{Files: files, Bytes: u.Bytes}, nil
 }

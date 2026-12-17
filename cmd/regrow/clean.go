@@ -187,9 +187,6 @@ func newRunExecutor(host engine.Host, catalog []engine.Rule, runID string, strea
 			engine.MeasureAerialVideos: func(ctx context.Context, _ engine.Action) (engine.CacheUsage, error) {
 				return scanner.MeasureAerialVideos(ctx, host)
 			},
-			engine.MeasureAgentScratch: func(ctx context.Context, a engine.Action) (engine.CacheUsage, error) {
-				return scanner.MeasureAgentScratch(ctx, a.Path)
-			},
 		},
 		RunID: runID,
 	}

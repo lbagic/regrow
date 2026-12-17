@@ -30,6 +30,7 @@ keeps:
   - "a session whose scratch holds the working folder of any of your running processes (`lsof`), or the program of a running process started by its full path"
   - "a session whose transcript or scratch changed in the last 24 hours, or since an unregistered `claude` process that a session started began running"
   - "a session whose scratch holds a git worktree, or a repository with a worktree elsewhere"
+  - "a session whose scratch holds a mounted volume, and every session when the mounted volumes cannot be listed"
   - "a numbered folder no transcript names, and every numbered folder when a transcript written since the oldest of them could not be read"
   - "a session whose transcript or scratch could not be read in full, and every session when a project folder under the scratch root cannot be read"
   - "everything, when regrow cannot tell which sessions are running (`ps`, `lsof` or a registry it cannot read): the rule then shows an error and offers nothing"

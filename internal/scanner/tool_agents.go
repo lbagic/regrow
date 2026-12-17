@@ -83,6 +83,15 @@ type liveness struct {
 	// session it runs is unknown, so nothing changed since then can be
 	// shown to have ended.
 	since time.Time
+	// started holds when each such process started.
+	started []time.Time
+}
+
+// startedSince reports whether a claude process that registers nowhere
+// started at or after t; ps gives start times to the second.
+func (l liveness) startedSince(t time.Time) bool {
+	t = t.Truncate(time.Second)
+	return slices.ContainsFunc(l.started, func(s time.Time) bool { return !s.Before(t) })
 }
 
 // recent says why a change at t keeps a session; "" when it does not.
@@ -121,8 +130,11 @@ type agentSessions struct {
 	// could be read; nil reads the projects folder of every config
 	// folder Live found.
 	Activity func(ctx context.Context, project, id string) (newest time.Time, complete bool)
-	Now      func() time.Time
-	w        *walker
+	// Mounts lists where volumes are mounted; nil reads the kernel's
+	// table.
+	Mounts func() ([]string, error)
+	Now    func() time.Time
+	w      *walker
 
 	mu    sync.Mutex
 	done  bool
@@ -215,9 +227,14 @@ type agentSession struct {
 	refs []sessionRef
 	// numbered: an s/<number> folder, whose owners its transcripts name.
 	numbered bool
+	// doomed: a folder a delete took aside and did not finish.
+	doomed bool
 }
 
 func (s agentSession) label() string {
+	if s.doomed {
+		return "left by an interrupted delete · " + filepath.Base(s.path)
+	}
 	if !s.numbered {
 		return "session " + filepath.Base(s.path)[:8] + " · " + filepath.Base(filepath.Dir(s.path))
 	}
@@ -272,6 +289,9 @@ func (a *agentSessions) list(ctx context.Context) (ended, kept []engine.Item, er
 	holders := map[string][]sessionRef{}
 	var numbered []string
 	for _, s := range sessions {
+		if s.doomed {
+			continue
+		}
 		if s.numbered {
 			numbered = append(numbered, s.path)
 			continue
@@ -286,9 +306,11 @@ func (a *agentSessions) list(ctx context.Context) (ended, kept []engine.Item, er
 		}
 	}
 	for i, s := range sessions {
-		if s.numbered {
+		switch {
+		case s.doomed:
+		case s.numbered:
 			s.refs = owners.names[s.path]
-		} else {
+		default:
 			s.refs = holders[s.refs[0].id]
 		}
 		sessions[i] = s
@@ -327,6 +349,21 @@ func (a *agentSessions) judge(ctx context.Context, s agentSession, live liveness
 	if err != nil || !found {
 		return engine.Item{}, "", found, err
 	}
+	mounted, merr := a.mountedIn(s.path)
+	if s.doomed {
+		switch {
+		case live.inside(s.path):
+			reason = "a running process works inside it"
+		case merr != nil || mounted != "":
+			reason = mountReason(s.path, mounted, merr)
+		}
+		if err := ctx.Err(); err != nil {
+			return engine.Item{}, "", false, err
+		}
+		// First in the plan: a delete already judged it, and the
+		// delete reopens what it cannot read.
+		return engine.Item{Path: s.path, Label: s.label(), Bytes: u.Bytes}, reason, true, nil
+	}
 	changed, complete := a.transcript(ctx, live, s.refs)
 	now := a.now()
 	switch {
@@ -346,6 +383,8 @@ func (a *agentSessions) judge(ctx context.Context, s agentSession, live liveness
 		reason = "transcript not fully readable"
 	case u.Partial:
 		reason = "not fully readable, so git worktrees inside cannot be ruled out"
+	case merr != nil || mounted != "":
+		reason = mountReason(s.path, mounted, merr)
 	default:
 		reason = worktreeReason(linkedOutside(ctx, w, s.path, links))
 	}
@@ -366,39 +405,13 @@ func (a *agentSessions) judge(ctx context.Context, s agentSession, live liveness
 }
 
 func (a *agentSessions) recheck(ctx context.Context, path string) error {
-	base, parent := filepath.Base(path), filepath.Dir(path)
-	numbered := filepath.Base(parent) == numberedDir && scratchNumRe.MatchString(base)
-	if !numbered && !sessionIDRe.MatchString(base) {
-		return fmt.Errorf("%s is not an agent session's scratch", path)
-	}
-	name := base
-	if !numbered {
-		name = base[:8]
-	}
 	live, err := a.live(ctx)
 	if err != nil {
-		return fmt.Errorf("cannot tell whether session %s is running: %w", name, err)
+		return fmt.Errorf("cannot tell whether the session of %s is running: %w", filepath.Base(path), err)
 	}
-	s := agentSession{path: path, numbered: numbered}
-	named := true
-	if numbered {
-		owners := a.owners(ctx, live, parent, []string{path})
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		s.refs, named = owners.names[path], owners.complete
-	} else {
-		project := filepath.Base(parent)
-		projects, err := holdersOf(ctx, a.walker(), filepath.Dir(parent), base)
-		if err != nil {
-			return fmt.Errorf("cannot tell which projects hold session %s: %w", name, err)
-		}
-		if !slices.Contains(projects, project) {
-			projects = append(projects, project)
-		}
-		for _, p := range projects {
-			s.refs = append(s.refs, sessionRef{p, base})
-		}
+	s, named, err := a.sessionAt(ctx, path, live)
+	if err != nil {
+		return err
 	}
 	_, reason, found, err := a.judge(ctx, s, live, named)
 	switch {
@@ -407,21 +420,78 @@ func (a *agentSessions) recheck(ctx context.Context, path string) error {
 	case !found:
 		return fmt.Errorf("%s is gone", path)
 	case reason != "":
-		return fmt.Errorf("session %s is kept now: %s", name, reason)
-	}
-	// The walk above can take seconds; a session resumed meanwhile has
-	// registered, or works in the folder, before it writes anything.
-	live, err = a.live(ctx)
-	if err != nil {
-		return fmt.Errorf("cannot tell whether session %s is running: %w", name, err)
-	}
-	switch {
-	case slices.ContainsFunc(s.refs, func(r sessionRef) bool { return live.sessions[r.id] }):
-		return fmt.Errorf("session %s is kept now: running", name)
-	case live.inside(path):
-		return fmt.Errorf("session %s is kept now: a running process works inside it", name)
+		return fmt.Errorf("session %s is kept now: %s", s.name(), reason)
 	}
 	return nil
+}
+
+func (s agentSession) name() string {
+	if s.numbered || s.doomed {
+		return filepath.Base(s.path)
+	}
+	return filepath.Base(s.path)[:8]
+}
+
+// mountedIn is a mount point inside dir, "" when there is none.
+func (a *agentSessions) mountedIn(dir string) (string, error) {
+	list := a.Mounts
+	if list == nil {
+		list = mountPoints
+	}
+	mounts, err := list()
+	if err != nil {
+		return "", err
+	}
+	for _, m := range mounts {
+		if strings.HasPrefix(scanSpelling(m), dir+string(filepath.Separator)) {
+			return m, nil
+		}
+	}
+	return "", nil
+}
+
+// mountReason keeps a folder holding a volume's mount point: the delete
+// enters no other volume, so it would fail there on every run.
+func mountReason(dir, mounted string, err error) string {
+	if err != nil {
+		return "the mounted volumes could not be listed, so one inside cannot be ruled out"
+	}
+	return "holds a mounted volume at " + relTo(dir, mounted) + "; unmount it first"
+}
+
+// sessionAt is the scratch folder at path and the sessions that own
+// it, as the scan would list them. named: for a numbered folder, every
+// transcript that could name it was read.
+func (a *agentSessions) sessionAt(ctx context.Context, path string, live liveness) (agentSession, bool, error) {
+	base, parent := filepath.Base(path), filepath.Dir(path)
+	s := agentSession{path: path}
+	switch {
+	case filepath.Base(parent) == doomedDir:
+		s.doomed = true
+		return s, true, nil
+	case filepath.Base(parent) == numberedDir && scratchNumRe.MatchString(base):
+		s.numbered = true
+		owners := a.owners(ctx, live, parent, []string{path})
+		if err := ctx.Err(); err != nil {
+			return s, false, err
+		}
+		s.refs = owners.names[path]
+		return s, owners.complete, nil
+	case sessionIDRe.MatchString(base):
+		project := filepath.Base(parent)
+		projects, err := holdersOf(ctx, a.walker(), filepath.Dir(parent), base)
+		if err != nil {
+			return s, false, fmt.Errorf("cannot tell which projects hold session %s: %w", base[:8], err)
+		}
+		if !slices.Contains(projects, project) {
+			projects = append(projects, project)
+		}
+		for _, p := range projects {
+			s.refs = append(s.refs, sessionRef{p, base})
+		}
+		return s, true, nil
+	}
+	return s, false, fmt.Errorf("%s is not an agent session's scratch", path)
 }
 
 // listSessions finds <root>/<project>/<session-id> and
@@ -451,6 +521,8 @@ func listSessions(ctx context.Context, w *walker, root string) (sessions []agent
 		for _, e := range entries {
 			switch {
 			case !e.IsDir():
+			case p.Name() == doomedDir:
+				sessions = append(sessions, agentSession{path: filepath.Join(dir, e.Name()), doomed: true})
 			case sessionIDRe.MatchString(e.Name()):
 				sessions = append(sessions, agentSession{path: filepath.Join(dir, e.Name()), refs: []sessionRef{{p.Name(), e.Name()}}})
 			case p.Name() == numberedDir && scratchNumRe.MatchString(e.Name()):
@@ -812,6 +884,7 @@ func claudeLiveness(ctx context.Context, w *walker, h claudeHost) (liveness, err
 		if live.since.IsZero() || started.Before(live.since) {
 			live.since = started
 		}
+		live.started = append(live.started, started)
 	}
 	for _, rs := range reg {
 		for _, r := range rs {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -69,16 +68,18 @@ func newScratchHarness(t *testing.T) *scratchHarness {
 			return nil, nil
 		},
 	}
-	h.ap.Measures = map[string]executor.Measure{
-		engine.MeasureAgentScratch: func(_ context.Context, a engine.Action) (engine.CacheUsage, error) { return h.measure(a.Path) },
-	}
-	goRun := h.ap.RunNative
-	h.ap.RunNative = func(ctx context.Context, argv []string) error {
-		if len(argv) == 5 && slices.Equal(argv[:4], engine.ScratchCommand("")[:4]) && strings.HasPrefix(argv[4], h.root+"/") {
-			h.ran = append(h.ran, argv)
-			return exec.Command(argv[0], argv[1:]...).Run()
-		}
-		return goRun(ctx, argv)
+	h.ap.Removers = map[string]executor.Remover{
+		engine.RemoveAgentScratch: func(_ context.Context, a engine.Action, _ time.Time) (engine.CacheUsage, error) {
+			if !strings.HasPrefix(a.Path, h.root+"/") {
+				t.Fatalf("refusing to delete %s: only the fixture's folders may go", a.Path)
+			}
+			h.ran = append(h.ran, a.Command)
+			u, err := h.measure(a.Path)
+			if err != nil {
+				return engine.CacheUsage{}, err
+			}
+			return u, os.RemoveAll(a.Path)
+		},
 	}
 	return h
 }

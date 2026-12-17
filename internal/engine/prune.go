@@ -276,22 +276,16 @@ func PrunePlan(ctx context.Context, host Host, r Rule, req PruneRequest) (Plan, 
 	}}}, survey, nil
 }
 
-// scratchScript opens the folder's own directories to its owner, then
-// deletes it: rm cannot empty a directory it may not write or read, such
-// as a Go module cache's, and the half-deleted folder would read as
-// changed and be kept a day, then fail again. Only directories change
-// mode: a file can be a hard link of one outside (a local git clone's
-// objects), and rm -f removes a read-only file as it is. find follows
-// no symlink, the folder itself included, and runs chmod on each
-// directory as it reaches it, before it reads inside; rm removes a
-// symlink without following it. A chmod that fails (a directory of
-// another user's) leaves rm to say what stayed.
-const scratchScript = `/usr/bin/find "$1" -type d ! -perm -0700 -exec /bin/chmod u+rwx {} \; ; exec /bin/rm -rf -- "$1"`
+// RemoveAgentScratch names the executor's in-process delete of a
+// session's scratch folder (scanner.RemoveAgentScratch): it follows no
+// symlink, enters no other volume, and changes the mode only of the
+// folders it empties, through their own handles.
+const RemoveAgentScratch = "agent-scratch"
 
-// ScratchCommand deletes one session's scratch folder; the path is $1,
-// never part of the script.
+// ScratchCommand describes the in-process delete for the plan and the
+// journal; nothing runs it.
 func ScratchCommand(path string) []string {
-	return []string{"/bin/sh", "-c", scratchScript, "regrow-scratch", path}
+	return []string{"regrow", "delete", "--no-follow", "--one-volume", path}
 }
 
 // scratchPlan plans one direct delete per ended session, oldest first
@@ -360,7 +354,7 @@ func scratchPlan(ctx context.Context, host Host, r Rule, req PruneRequest) (Plan
 			Kind:      ActionPrune,
 			Command:   ScratchCommand(it.Path),
 			PreAction: r.PreAction,
-			Measure:   MeasureAgentScratch,
+			Remove:    RemoveAgentScratch,
 			Path:      it.Path,
 			Bytes:     it.Bytes,
 		})

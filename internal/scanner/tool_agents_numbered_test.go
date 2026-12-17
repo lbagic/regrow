@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lbagic/regrow/internal/engine"
 	"github.com/lbagic/regrow/internal/executor"
 	"github.com/lbagic/regrow/internal/oplog"
@@ -334,6 +336,9 @@ func TestAgentScratchPruneEndToEnd(t *testing.T) {
 	rule := catalog[i]
 	live := numberedLive(real, config)
 	clock := func() time.Time { return now }
+	// A delete that stopped midway, a crash say, left a folder aside.
+	leftover := filepath.Join(real, doomedDir, "100000000050.0badf00d")
+	writeFile(t, filepath.Join(leftover, "scratchpad", "out.bin"), 500_000)
 	plan, survey, err := engine.PrunePlan(context.Background(), engine.Host{Home: home}, rule, engine.PruneRequest{
 		Now: now, Free: 10_000_000, Target: 14_000_000, Volume: real,
 		Items: func(ctx context.Context, _ engine.Rule) ([]engine.Item, error) {
@@ -346,12 +351,12 @@ func TestAgentScratchPruneEndToEnd(t *testing.T) {
 	var planned []string
 	for _, a := range plan.Actions {
 		planned = append(planned, filepath.Base(a.Path))
-		if a.PreAction != engine.PreActionAgentScratchRecheck || a.Measure != engine.MeasureAgentScratch || !slices.Equal(a.Command, engine.ScratchCommand(a.Path)) {
-			t.Errorf("action %+v: want rm under the recheck and the measure", a)
+		if a.PreAction != engine.PreActionAgentScratchRecheck || a.Remove != engine.RemoveAgentScratch || !slices.Equal(a.Command, engine.ScratchCommand(a.Path)) {
+			t.Errorf("action %+v: want the in-process delete under the recheck", a)
 		}
 	}
-	if want := []string{"100000000001", "100000000002"}; !slices.Equal(planned, want) {
-		t.Fatalf("planned %v, want the two oldest ended sessions, enough for 4 MB: %v (survey %+v)", planned, want, survey)
+	if want := []string{"100000000050.0badf00d", "100000000001", "100000000002"}; !slices.Equal(planned, want) {
+		t.Fatalf("planned %v, want the interrupted delete's leftover, then the two oldest ended sessions, enough for 4 MB: %v (survey %+v)", planned, want, survey)
 	}
 
 	logPath := filepath.Join(t.TempDir(), "oplog.jsonl")
@@ -368,9 +373,9 @@ func TestAgentScratchPruneEndToEnd(t *testing.T) {
 				return nil, recheck.recheck(ctx, a.Path)
 			},
 		},
-		Measures: map[string]executor.Measure{
-			engine.MeasureAgentScratch: func(ctx context.Context, a engine.Action) (engine.CacheUsage, error) {
-				return MeasureAgentScratch(ctx, a.Path)
+		Removers: map[string]executor.Remover{
+			engine.RemoveAgentScratch: func(ctx context.Context, a engine.Action, checked time.Time) (engine.CacheUsage, error) {
+				return recheck.remove(ctx, a.Path, checked)
 			},
 		},
 	}
@@ -380,14 +385,20 @@ func TestAgentScratchPruneEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Done != 1 || res.Failed != 1 || res.Pruned.Bytes < 3_000_000 {
-		t.Errorf("result %+v: want the oldest deleted and measured, the resumed one refused", res)
+	if res.Done != 2 || res.Failed != 1 || res.Pruned.Bytes < 3_500_000 || res.Pruned.Files < 3 {
+		t.Errorf("result %+v: want the leftover and the oldest deleted and counted, the resumed one refused", res)
+	}
+	if _, err := os.Lstat(leftover); !os.IsNotExist(err) {
+		t.Errorf("the leftover is still there: %v", err)
+	}
+	if rest, _ := os.ReadDir(filepath.Join(real, doomedDir)); len(rest) != 0 {
+		t.Errorf("the doomed folder still holds %v", rest)
 	}
 	entries, err := oplog.Read(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 4 || entries[0].Event != oplog.EventStart || entries[0].Kind != string(engine.ActionPrune) {
+	if len(entries) != 6 || entries[0].Event != oplog.EventStart || entries[0].Kind != string(engine.ActionPrune) {
 		t.Errorf("journal %+v: want a start line before each action", entries)
 	}
 
@@ -464,28 +475,220 @@ func TestClaudeLivenessCountsEveryWorkingFolder(t *testing.T) {
 	}
 }
 
-// A session resumed while the recheck walks its folder has registered
-// before it writes anything; the recheck reads the processes again
-// after its walk.
-func TestRecheckSeesAResumeDuringItsWalk(t *testing.T) {
+// After the rename the processes are read again: a session that woke
+// since the recheck began gets its folder back, at its own path, and
+// nothing is deleted.
+func TestRemoveAgentScratchPutsBackAWokenSession(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name string
+		wake func(live *liveness, real, doomed string)
+	}{
+		{"registered", func(l *liveness, _, _ string) { l.sessions[nidEnded] = true }},
+		{"working inside", func(l *liveness, _, doomed string) { l.paths = append(l.paths, filepath.Join(doomed, "scratchpad")) }},
+		{"claude --continue, not yet registered", func(l *liveness, _, _ string) { l.started = append(l.started, now) }},
+	} {
+		_, real, _, config := numberedFixture(t, now)
+		folder := filepath.Join(real, numberedDir, "100000000002")
+		reads := 0
+		base := numberedLive(real, config)
+		a := &agentSessions{
+			Live: func(ctx context.Context) (liveness, error) {
+				reads++
+				live, err := base(ctx)
+				if reads > 1 {
+					entries, _ := os.ReadDir(filepath.Join(real, doomedDir))
+					doomed := ""
+					if len(entries) == 1 {
+						doomed = filepath.Join(real, doomedDir, entries[0].Name())
+					}
+					tc.wake(&live, real, doomed)
+				}
+				return live, err
+			},
+			Now: func() time.Time { return now },
+			w:   testWalker(),
+		}
+		u, err := a.remove(context.Background(), folder, now.Add(-time.Second))
+		if err == nil || !strings.Contains(err.Error(), "kept now") || u.Files != 0 {
+			t.Errorf("%s: remove = %+v, %v; want it kept", tc.name, u, err)
+		}
+		if _, err := os.Stat(filepath.Join(folder, "scratchpad", "out.bin")); err != nil {
+			t.Errorf("%s: the folder is not back in place: %v", tc.name, err)
+		}
+		if rest, _ := os.ReadDir(filepath.Join(real, doomedDir)); len(rest) != 0 {
+			t.Errorf("%s: the doomed folder still holds %v", tc.name, rest)
+		}
+	}
+}
+
+// An unregistered claude process that started before the recheck began
+// is not a session waking up.
+func TestRemoveAgentScratchIgnoresAnOlderUnregisteredProcess(t *testing.T) {
 	now := time.Now()
 	_, real, _, config := numberedFixture(t, now)
-	reads := 0
 	base := numberedLive(real, config)
 	a := &agentSessions{
 		Live: func(ctx context.Context) (liveness, error) {
-			reads++
 			live, err := base(ctx)
-			if reads > 1 {
-				live.sessions[nidEnded] = true
-			}
+			live.started = []time.Time{now.Add(-time.Hour)}
 			return live, err
 		},
 		Now: func() time.Time { return now },
 		w:   testWalker(),
 	}
-	err := a.recheck(context.Background(), filepath.Join(real, numberedDir, "100000000002"))
-	if err == nil || !strings.Contains(err.Error(), "running") {
-		t.Errorf("recheck = %v after %d process reads, want the resumed session kept", err, reads)
+	folder := filepath.Join(real, numberedDir, "100000000002")
+	u, err := a.remove(context.Background(), folder, now)
+	if err != nil || u.Files == 0 {
+		t.Errorf("remove = %+v, %v; want the folder deleted", u, err)
+	}
+	if _, err := os.Lstat(folder); !os.IsNotExist(err) {
+		t.Errorf("folder still there: %v", err)
+	}
+}
+
+// removeTree along what a session's folder can hold: every row inside
+// is deleted, nothing outside changes, its mode included, and a folder
+// on another volume is left whole.
+func TestRemoveTree(t *testing.T) {
+	tmp := t.TempDir()
+	out := filepath.Join(tmp, "out")
+	doomed := filepath.Join(tmp, doomedDir)
+	scratch := filepath.Join(doomed, "100000000001.00000000")
+	mk := func(p string) {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chmod := func(p string, m os.FileMode) {
+		if err := os.Chmod(p, m); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(p, 0o755) })
+	}
+	// Outside: a repository object a local clone hard-links, and a
+	// read-only folder a link points at.
+	writeFile(t, filepath.Join(out, "obj"), 100)
+	chmod(filepath.Join(out, "obj"), 0o444)
+	mk(filepath.Join(out, "ro"))
+	writeFile(t, filepath.Join(out, "ro", "keep"), 100)
+	chmod(filepath.Join(out, "ro"), 0o555)
+	// Inside: a Go module cache (read-only folders), a folder its owner
+	// may not even read, the clone's hard link, a link out, and a folder
+	// the test reports as on another volume, a mount.
+	writeFile(t, filepath.Join(scratch, "mod", "pkg@v1", "sub", "f.go"), 100)
+	chmod(filepath.Join(scratch, "mod", "pkg@v1", "sub"), 0o555)
+	chmod(filepath.Join(scratch, "mod", "pkg@v1"), 0o555)
+	writeFile(t, filepath.Join(scratch, "locked", "deep", "f"), 100)
+	chmod(filepath.Join(scratch, "locked"), 0)
+	mk(filepath.Join(scratch, "clone"))
+	if err := os.Link(filepath.Join(out, "obj"), filepath.Join(scratch, "clone", "obj")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(out, "ro"), filepath.Join(scratch, "link")); err != nil {
+		t.Fatal(err)
+	}
+	mount := filepath.Join(scratch, "mnt")
+	writeFile(t, filepath.Join(mount, "remote.txt"), 100)
+	onMount := func(path string, st *unix.Stat_t) uint64 {
+		if path == mount {
+			return uint64(st.Dev) + 1
+		}
+		return uint64(st.Dev)
+	}
+
+	u, err := removeTree(scratch, onMount)
+	if err == nil || !strings.Contains(err.Error(), "another volume") {
+		t.Errorf("err = %v, want the mount refused", err)
+	}
+	if _, err := os.Stat(filepath.Join(mount, "remote.txt")); err != nil {
+		t.Errorf("the mount's file is gone: %v", err)
+	}
+	for _, p := range []string{"mod", "locked", "clone", "link"} {
+		if _, err := os.Lstat(filepath.Join(scratch, p)); !os.IsNotExist(err) {
+			t.Errorf("%s is still there: %v", p, err)
+		}
+	}
+	if u.Files != 4 {
+		t.Errorf("deleted %d files, want 4 (the mount's left)", u.Files)
+	}
+	for p, want := range map[string]os.FileMode{filepath.Join(out, "obj"): 0o444, filepath.Join(out, "ro"): 0o555, filepath.Join(out, "ro", "keep"): 0o644} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("%s outside the folder is gone: %v", p, err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Errorf("%s mode %o, want %o: the delete changed a file outside its folder", p, got, want)
+		}
+	}
+
+	// With the mount gone, the rest goes.
+	if _, err := removeTree(scratch, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(scratch); !os.IsNotExist(err) {
+		t.Errorf("%s is still there: %v", scratch, err)
+	}
+
+	// A folder path that is itself a link: the link goes, not its target.
+	linked := filepath.Join(doomed, "100000000002.00000000")
+	if err := os.Symlink(out, linked); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := removeTree(linked, nil); err != nil || u.Files != 1 {
+		t.Errorf("removeTree of a link = %+v, %v", u, err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "obj")); err != nil {
+		t.Errorf("the link's target lost its files: %v", err)
+	}
+}
+
+// A folder holding a volume's mount point is kept, a delete's leftover
+// included: the delete would stop at the mount on every run. A mount
+// table that cannot be read keeps every folder.
+func TestAgentSessionsKeepAFolderHoldingAMount(t *testing.T) {
+	now := time.Now()
+	root, real, _, config := numberedFixture(t, now)
+	leftover := filepath.Join(real, doomedDir, "100000000050.0badf00d")
+	writeFile(t, filepath.Join(leftover, "x"), 100)
+	mounts := []string{
+		"/",
+		// Spelled as the mount table spells /tmp paths on macOS.
+		filepath.Join(real, numberedDir, "100000000002", "scratchpad", "mnt"),
+		filepath.Join(leftover, "mnt"),
+	}
+	var mountErr error
+	a := func() *agentSessions {
+		return &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker(),
+			Mounts: func() ([]string, error) { return mounts, mountErr }}
+	}
+	ended, err := a().Ended(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, it := range ended {
+		got = append(got, filepath.Base(it.Path))
+	}
+	slices.Sort(got)
+	if want := []string{"100000000001", "100000000003"}; !slices.Equal(got, want) {
+		t.Errorf("ended %v, want %v", got, want)
+	}
+	kept, _ := a().Kept(context.Background())
+	for _, it := range kept {
+		switch filepath.Base(it.Path) {
+		case "100000000002":
+			if !strings.HasSuffix(it.Label, "holds a mounted volume at scratchpad/mnt; unmount it first") {
+				t.Errorf("label %q", it.Label)
+			}
+		case filepath.Base(leftover):
+			if !strings.HasSuffix(it.Label, "holds a mounted volume at mnt; unmount it first") {
+				t.Errorf("leftover label %q", it.Label)
+			}
+		}
+	}
+	mountErr = errors.New("getfsstat failed")
+	if ended, _ := a().Ended(context.Background()); len(ended) != 0 {
+		t.Errorf("ended %d folders with the mount table unread, want none", len(ended))
 	}
 }
