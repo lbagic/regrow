@@ -1,0 +1,425 @@
+package scanner
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lbagic/regrow/internal/engine"
+	"github.com/lbagic/regrow/internal/executor"
+	"github.com/lbagic/regrow/internal/oplog"
+	"github.com/lbagic/regrow/internal/trash"
+)
+
+// Synthetic sessions of the numbered layout, one per role.
+const (
+	nidOlder    = "10000000-0000-4000-8000-000000000001"
+	nidEnded    = "10000000-0000-4000-8000-000000000002"
+	nidYoungest = "10000000-0000-4000-8000-000000000003"
+	nidFresh    = "10000000-0000-4000-8000-000000000004"
+	nidChat     = "10000000-0000-4000-8000-000000000005"
+	nidRunning  = "10000000-0000-4000-8000-000000000006"
+	nidWorktree = "10000000-0000-4000-8000-000000000007"
+	nidShared   = "10000000-0000-4000-8000-000000000008"
+	nidResumed  = "10000000-0000-4000-8000-000000000009"
+	nidInside   = "10000000-0000-4000-8000-00000000000a"
+)
+
+// numbered is one s/<number> folder of the fixture: the session that
+// names it, its scratch's age and size, and its transcript's age.
+type numbered struct {
+	num        string
+	id         string
+	scratchAge time.Duration
+	chatAge    time.Duration
+	bytes      int
+}
+
+var numberedRoles = []numbered{
+	{"100000000001", nidOlder, 96 * time.Hour, 96 * time.Hour, 3_000_000},
+	{"100000000002", nidEnded, 72 * time.Hour, 72 * time.Hour, 2_000_000},
+	{"100000000003", nidYoungest, 48 * time.Hour, 48 * time.Hour, 1_000_000},
+	{"100000000004", nidFresh, 72 * time.Hour, 72 * time.Hour, 1_000_000},
+	{"100000000005", nidChat, 72 * time.Hour, 2 * time.Hour, 1_000_000},
+	{"100000000006", nidRunning, 72 * time.Hour, 72 * time.Hour, 1_000_000},
+	{"100000000007", nidWorktree, 72 * time.Hour, 72 * time.Hour, 1_000_000},
+	{"100000000008", nidShared, 72 * time.Hour, 72 * time.Hour, 1_000_000},
+	{"100000000010", nidInside, 72 * time.Hour, 72 * time.Hour, 1_000_000},
+}
+
+// transcriptLines is what a transcript holds around the field that names
+// its scratch: a message that quotes the field for another folder, its
+// quotes escaped, which names nothing.
+func transcriptLines(scratch ...string) string {
+	var b strings.Builder
+	b.WriteString(`{"type":"user","message":{"content":"see \"scratchpadDirectory\":\"/elsewhere/s/999999999999/scratchpad\""}}` + "\n")
+	for _, s := range scratch {
+		fmt.Fprintf(&b, `{"type":"attachment","attachment":{"type":"env","scratchpadDirectory":"%s"}}`+"\n", s)
+	}
+	return b.String()
+}
+
+func setAge(t *testing.T, path string, at time.Time) {
+	t.Helper()
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// numberedFixture lays out a fixture $HOME, whose config folder holds
+// the transcripts, and a fixture scratch root in its own temp folder,
+// reached through a symlink as /tmp is. It returns the root as given,
+// its real path and the config folder.
+func numberedFixture(t *testing.T, now time.Time) (root, real, home, config string) {
+	t.Helper()
+	tmp := t.TempDir()
+	if err := os.Mkdir(filepath.Join(tmp, "private-tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("private-tmp", filepath.Join(tmp, "tmp")); err != nil {
+		t.Fatal(err)
+	}
+	root = filepath.Join(tmp, "tmp", "claude-1000")
+	home = filepath.Join(tmp, "home")
+	config = filepath.Join(home, ".claude")
+	realTmp, err := filepath.EvalSymlinks(filepath.Join(tmp, "private-tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	real = filepath.Join(realTmp, "claude-1000")
+	sdir := filepath.Join(real, numberedDir)
+	repo := filepath.Join(tmp, "repo", ".git", "worktrees", "wt")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range numberedRoles {
+		folder := filepath.Join(sdir, r.num)
+		writeFile(t, filepath.Join(folder, "scratchpad", "out.bin"), r.bytes)
+		if r.id == nidWorktree {
+			writeText(t, filepath.Join(folder, "scratchpad", "wt", ".git"), "gitdir: "+repo+"\n")
+		}
+		ageTree(t, folder, now.Add(-r.scratchAge))
+		transcript := filepath.Join(config, "projects", projDir, r.id+".jsonl")
+		writeText(t, transcript, transcriptLines(filepath.Join(folder, "scratchpad")))
+		setAge(t, transcript, now.Add(-r.chatAge))
+	}
+	// The fresh session wrote into its scratch an hour ago.
+	fresh := filepath.Join(sdir, "100000000004", "scratchpad", "out.bin")
+	setAge(t, fresh, now.Add(-time.Hour))
+	// A running session resumed into the shared folder: its transcript
+	// names it beside the ended session's.
+	resumed := filepath.Join(config, "projects", otherDir, nidResumed+".jsonl")
+	writeText(t, resumed, transcriptLines(filepath.Join(sdir, "100000000008", "scratchpad")))
+	setAge(t, resumed, now.Add(-72*time.Hour))
+	// A folder no transcript names, and folders under s/ that are not a
+	// session's.
+	writeFile(t, filepath.Join(sdir, "100000000099", "scratchpad", "x"), 1000)
+	ageTree(t, filepath.Join(sdir, "100000000099"), now.Add(-72*time.Hour))
+	writeFile(t, filepath.Join(sdir, "other-tool", "engine.mjs"), 1000)
+	ageTree(t, filepath.Join(sdir, "other-tool"), now.Add(-72*time.Hour))
+	return root, real, home, config
+}
+
+func numberedLive(real, config string) func(context.Context) (liveness, error) {
+	return func(context.Context) (liveness, error) {
+		return liveness{
+			sessions: map[string]bool{nidRunning: true, nidResumed: true},
+			paths:    []string{filepath.Join(real, numberedDir, "100000000010", "scratchpad", "server")},
+			configs:  []string{config},
+		}, nil
+	}
+}
+
+func TestAgentSessionsNumberedLayout(t *testing.T) {
+	now := time.Now()
+	root, real, _, config := numberedFixture(t, now)
+	a := &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}
+	ended, err := a.Ended(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, _ := a.Kept(context.Background())
+
+	var gotEnded []string
+	for _, it := range ended {
+		gotEnded = append(gotEnded, filepath.Base(it.Path))
+		if !strings.HasPrefix(it.Path, real+"/") {
+			t.Errorf("item path %q: want it under the real root %q", it.Path, real)
+		}
+	}
+	slices.Sort(gotEnded)
+	if want := []string{"100000000001", "100000000002", "100000000003"}; !slices.Equal(gotEnded, want) {
+		t.Errorf("ended = %v, want %v", gotEnded, want)
+	}
+	for _, it := range ended {
+		if filepath.Base(it.Path) == "100000000002" {
+			if want := "session " + nidEnded[:8] + " · " + projDir + " · s/100000000002"; it.Label != want {
+				t.Errorf("label = %q, want %q", it.Label, want)
+			}
+		}
+	}
+
+	wantKept := map[string]string{
+		"100000000004": "scratch changed within 24h",
+		"100000000005": "transcript changed within 24h",
+		"100000000006": "running",
+		"100000000007": "holds git worktree scratchpad/wt; remove the worktree first",
+		"100000000008": "running",
+		"100000000010": "a running process works inside it",
+		"100000000099": "no session's transcript names it",
+	}
+	got := map[string]string{}
+	for _, it := range kept {
+		got[filepath.Base(it.Path)] = it.Label
+	}
+	if len(got) != len(wantKept) {
+		t.Errorf("kept %v, want %d folders", slices.Sorted(func(yield func(string) bool) {
+			for k := range got {
+				if !yield(k) {
+					return
+				}
+			}
+		}), len(wantKept))
+	}
+	for num, reason := range wantKept {
+		if label, ok := got[num]; !ok || !strings.HasSuffix(label, " — "+reason) {
+			t.Errorf("s/%s kept as %q, want reason %q", num, label, reason)
+		}
+	}
+	if label := got["100000000008"]; !strings.Contains(label, " and 1 more") {
+		t.Errorf("shared folder label %q, want both sessions counted", label)
+	}
+}
+
+// A transcript that cannot be read could name any numbered folder.
+func TestAgentSessionsNumberedUnreadableTranscript(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	now := time.Now()
+	root, real, _, config := numberedFixture(t, now)
+	locked := filepath.Join(config, "projects", otherDir, "20000000-0000-4000-8000-000000000001.jsonl")
+	writeText(t, locked, "{}\n")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	a := &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}
+	ended, err := a.Ended(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ended) != 0 {
+		t.Errorf("ended %d numbered folders with a transcript unread, want none", len(ended))
+	}
+	kept, _ := a.Kept(context.Background())
+	for _, it := range kept {
+		if filepath.Base(it.Path) == "100000000002" && !strings.HasSuffix(it.Label, "which session it is cannot be told") {
+			t.Errorf("label %q, want the unread transcript as the reason", it.Label)
+		}
+	}
+}
+
+// A transcript last written before the oldest folder was made is not
+// read: it cannot name a folder made after it.
+func TestAgentSessionsNumberedReadsOnlyTranscriptsSinceTheFolders(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("folder birth times are read on macOS only")
+	}
+	now := time.Now()
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(real, "claude-1000")
+	folder := filepath.Join(root, numberedDir, "100000000001")
+	writeFile(t, filepath.Join(folder, "scratchpad", "x"), 1000)
+	config := filepath.Join(real, "home", ".claude")
+	transcript := filepath.Join(config, "projects", projDir, nidOlder+".jsonl")
+	writeText(t, transcript, transcriptLines(filepath.Join(folder, "scratchpad")))
+	setAge(t, transcript, now.Add(-72*time.Hour))
+	a := &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}
+	kept, err := a.Kept(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 1 || !strings.HasSuffix(kept[0].Label, "no session's transcript names it") {
+		t.Errorf("kept %+v, want the folder unnamed", kept)
+	}
+}
+
+func TestRecheckNumberedScratch(t *testing.T) {
+	now := time.Now()
+	_, real, _, config := numberedFixture(t, now)
+	a := &agentSessions{Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}
+	sdir := filepath.Join(real, numberedDir)
+	if err := a.recheck(context.Background(), filepath.Join(sdir, "100000000002")); err != nil {
+		t.Errorf("recheck of an ended folder: %v", err)
+	}
+	for num, why := range map[string]string{
+		"100000000006": "running",
+		"100000000004": "scratch changed within 24h",
+		"100000000099": "no session's transcript names it",
+	} {
+		err := a.recheck(context.Background(), filepath.Join(sdir, num))
+		if err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("recheck of s/%s = %v, want it kept: %s", num, err, why)
+		}
+	}
+	if err := a.recheck(context.Background(), filepath.Join(sdir, "other-tool")); err == nil {
+		t.Error("recheck of a folder that is not a session's passed")
+	}
+	// Resumed since the scan: its transcript changed a moment ago.
+	setAge(t, filepath.Join(config, "projects", projDir, nidEnded+".jsonl"), now)
+	if err := a.recheck(context.Background(), filepath.Join(sdir, "100000000002")); err == nil || !strings.Contains(err.Error(), "transcript changed within 24h") {
+		t.Errorf("recheck of a resumed session = %v, want it kept", err)
+	}
+}
+
+func TestNamedScratch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	want := []string{"/r/s/1/scratchpad", "/r/s/2/scratchpad"}
+	// The second field straddles the first chunk's end.
+	first := transcriptLines(want[0])
+	pad := (1 << 20) - len(first) - 10
+	body := first + strings.Repeat("x", pad) + "\n" + transcriptLines(want[1], want[0])
+	writeText(t, path, body)
+	got, err := namedScratch(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("named = %v, want %v", got, want)
+	}
+	writeText(t, path, `{"attachment":{"scratchpadDirectory":"/r/s/1\u002fscratchpad"}}`+"\n")
+	if _, err := namedScratch(context.Background(), path); err == nil {
+		t.Error("an escaped scratch path was read as plain")
+	}
+}
+
+// The whole path from the scan to the deletion, on fixture folders:
+// autotrim's plan takes the ended sessions oldest first and stops once
+// they hold what free space lacks; each folder is judged again right
+// before rm deletes it, and every other folder stays.
+func TestAgentScratchPruneEndToEnd(t *testing.T) {
+	now := time.Now()
+	root, real, home, config := numberedFixture(t, now)
+	catalog, err := engine.LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(catalog, func(r engine.Rule) bool { return r.ID == engine.RuleAgentScratch })
+	rule := catalog[i]
+	live := numberedLive(real, config)
+	clock := func() time.Time { return now }
+	plan, survey, err := engine.PrunePlan(context.Background(), engine.Host{Home: home}, rule, engine.PruneRequest{
+		Now: now, Free: 10_000_000, Target: 14_000_000, Volume: real,
+		Items: func(ctx context.Context, _ engine.Rule) ([]engine.Item, error) {
+			return (&agentSessions{Root: root, Live: live, Now: clock, w: testWalker()}).Ended(ctx)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planned []string
+	for _, a := range plan.Actions {
+		planned = append(planned, filepath.Base(a.Path))
+		if a.PreAction != engine.PreActionAgentScratchRecheck || a.Measure != engine.MeasureAgentScratch || !slices.Equal(a.Command, engine.ScratchCommand(a.Path)) {
+			t.Errorf("action %+v: want rm under the recheck and the measure", a)
+		}
+	}
+	if want := []string{"100000000001", "100000000002"}; !slices.Equal(planned, want) {
+		t.Fatalf("planned %v, want the two oldest ended sessions, enough for 4 MB: %v (survey %+v)", planned, want, survey)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "oplog.jsonl")
+	log, err := oplog.Open(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+	recheck := &agentSessions{Live: live, Now: clock, w: testWalker()}
+	exec := &executor.Executor{
+		Log: log,
+		PreActions: map[string]executor.PreAction{
+			engine.PreActionAgentScratchRecheck: func(ctx context.Context, a engine.Action) (*trash.Receipt, error) {
+				return nil, recheck.recheck(ctx, a.Path)
+			},
+		},
+		Measures: map[string]executor.Measure{
+			engine.MeasureAgentScratch: func(ctx context.Context, a engine.Action) (engine.CacheUsage, error) {
+				return MeasureAgentScratch(ctx, a.Path)
+			},
+		},
+	}
+	// The second session is resumed between the plan and its delete.
+	setAge(t, filepath.Join(config, "projects", projDir, nidEnded+".jsonl"), now)
+	res, err := exec.Execute(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Done != 1 || res.Failed != 1 || res.Pruned.Bytes < 3_000_000 {
+		t.Errorf("result %+v: want the oldest deleted and measured, the resumed one refused", res)
+	}
+	entries, err := oplog.Read(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 4 || entries[0].Event != oplog.EventStart || entries[0].Kind != string(engine.ActionPrune) {
+		t.Errorf("journal %+v: want a start line before each action", entries)
+	}
+
+	var left []string
+	list, err := os.ReadDir(filepath.Join(real, numberedDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range list {
+		left = append(left, e.Name())
+	}
+	want := []string{"100000000002", "100000000003", "100000000004", "100000000005", "100000000006", "100000000007", "100000000008", "100000000010", "100000000099", "other-tool"}
+	if !slices.Equal(left, want) {
+		t.Errorf("left %v, want %v", left, want)
+	}
+}
+
+// Free space at the target plans nothing; under it by little, only the
+// oldest session goes.
+func TestAgentScratchPruneStopsAtTheTarget(t *testing.T) {
+	now := time.Now()
+	root, real, home, config := numberedFixture(t, now)
+	catalog, err := engine.LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := catalog[slices.IndexFunc(catalog, func(r engine.Rule) bool { return r.ID == engine.RuleAgentScratch })]
+	items := func(ctx context.Context, _ engine.Rule) ([]engine.Item, error) {
+		return (&agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}).Ended(ctx)
+	}
+	for _, tc := range []struct {
+		free, target int64
+		want         []string
+	}{
+		{20_000_000, 20_000_000, nil},
+		{20_000_000, 20_000_001, []string{"100000000001"}},
+		{0, engine.TrimToKeepUnder, []string{"100000000001", "100000000002", "100000000003"}},
+	} {
+		plan, _, err := engine.PrunePlan(context.Background(), engine.Host{Home: home}, rule, engine.PruneRequest{Now: now, Free: tc.free, Target: tc.target, Items: items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, a := range plan.Actions {
+			got = append(got, filepath.Base(a.Path))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("free %d, target %d: planned %v, want %v", tc.free, tc.target, got, tc.want)
+		}
+	}
+}

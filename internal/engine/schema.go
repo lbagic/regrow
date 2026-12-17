@@ -414,7 +414,12 @@ var knownHolds = map[string]bool{HoldAerialPicks: true}
 // registered on the executor.
 const MeasureAerialVideos = "aerial-videos"
 
-var knownMeasures = map[string]bool{MeasureAerialVideos: true}
+// MeasureAgentScratch counts the files and bytes in an agent session's
+// scratch folder, the action's path, which agent-scratch's prune
+// deletes directly.
+const MeasureAgentScratch = "agent-scratch"
+
+var knownMeasures = map[string]bool{MeasureAerialVideos: true, MeasureAgentScratch: true}
 
 // KnownMeasures lists every measure name a rule may declare, sorted.
 func KnownMeasures() []string {

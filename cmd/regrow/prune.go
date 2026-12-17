@@ -93,6 +93,9 @@ func stillLockedLines(r engine.Rule, gate error) []string {
 }
 
 func previewLines(r engine.Rule, p autopilot.Preview) []string {
+	if r.ID == engine.RuleAgentScratch {
+		return scratchPreviewLines(r, p)
+	}
 	var lines []string
 	s := p.Survey
 	if s.Cache != "" {
@@ -122,4 +125,38 @@ func previewLines(r engine.Rule, p autopilot.Preview) []string {
 		lines = append(lines, fmt.Sprintf("A build is running (%s): --yes refuses until it has finished.", strings.Join(p.Running, ", ")))
 	}
 	return append(lines, fmt.Sprintf("Run `regrow prune %s --yes` to execute.", autopilot.Name(r)))
+}
+
+// scratchPreviewLines lists the session folders a manual prune of
+// agent-scratch would delete, oldest first.
+func scratchPreviewLines(r engine.Rule, p autopilot.Preview) []string {
+	s := p.Survey
+	lines := []string{
+		r.Title,
+		fmt.Sprintf("  now     %s in %d ended sessions", tui.HumanBytes(s.CacheBytes), s.CacheFiles),
+		fmt.Sprintf("  policy  keep every session that runs, or whose transcript or scratch changed in the last %s; delete the rest, oldest first", r.Prune.MinAge),
+	}
+	if len(p.Plan.Actions) == 0 {
+		for _, sk := range p.Plan.Skipped {
+			lines = append(lines, fmt.Sprintf("Nothing to prune: %s.", sk.Reason))
+		}
+		return lines
+	}
+	lines = append(lines, "DRY RUN — the commands that WOULD run (nothing executed):")
+	for i, a := range p.Plan.Actions {
+		last := ""
+		if i < len(s.Folders) {
+			last = s.Folders[i].LastUsed.Local().Format("2006-01-02 15:04")
+		}
+		lines = append(lines, fmt.Sprintf("  %s  (last changed %s)", tui.ActionLine(a), last))
+	}
+	for _, sk := range p.Plan.Skipped {
+		lines = append(lines, "  skipped: "+sk.Reason)
+	}
+	lines = append(lines,
+		fmt.Sprintf("Would delete about %s in %d session folders.", tui.HumanBytes(s.Bytes), s.Files),
+		"Direct delete: no Trash, no undo. Each folder is judged again right before it goes; a resumed session finds its scratch gone.",
+		fmt.Sprintf("Run `regrow prune %s --yes` to execute.", autopilot.Name(r)),
+	)
+	return lines
 }

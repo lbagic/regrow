@@ -1377,8 +1377,8 @@ function drawRules() {
       ${rs.unknown_off && rs.unknown_off.length ? h`<div class="note">${ICON.caution}<span>The config file turns off <span class="mono">${rs.unknown_off.join(', ')}</span>, which no rule is called: a rule meant there still runs.</span></div>` : ''}
       ${!S.rulesNote ? '' : S.rulesNote === rs.error ? h`<div class="note">${ICON.caution}<span>That change did not take.</span></div>` : h`<div class="note">${ICON.caution}<span>That change did not take: <span class="err mono">${S.rulesNote}</span></span></div>`}</section>
     ${section('Preferences', '', '', [
-      setting('autotrim', 'Trim the Go build cache when space is low', h`Runs <span class="mono">regrow prune go-build</span> by itself while free space is low, once one <span class="mono">regrow prune go-build --yes</span> has completed. The same switch as the menu's.${trims}`,
-        at == null ? state('…') : h`${state(at ? 'on' : 'off')}${switchOf(at, 'autotrim', 'Trim the Go build cache when space is low')}`),
+      setting('autotrim', 'Autotrim when space is low', h`Runs <span class="mono">regrow prune agent-scratch</span> and <span class="mono">regrow prune go-build</span> by itself while free space is low, each once one <span class="mono">--yes</span> run of it has completed. The same switch as the menu's.${trims}`,
+        at == null ? state('…') : h`${state(at ? 'on' : 'off')}${switchOf(at, 'autotrim', 'Autotrim when space is low')}`),
       setting('beta', 'Scan beta rules', `${num(beta, 'rule')} still in staged rollout. Each still goes through the plan and your confirm.`,
         rs.beta_flag ? state('on, by --beta-rules') : h`${state(rs.beta ? 'on' : 'off')}${switchOf(rs.beta, 'beta', 'Scan beta rules')}`),
     ])}

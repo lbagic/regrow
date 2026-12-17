@@ -174,7 +174,14 @@ func (e *Executor) Execute(ctx context.Context, plan engine.Plan) (Result, error
 				actErr = runNative(ctx, a.Command)
 			}
 		case engine.ActionPrune:
-			pruned, actErr = e.prune(ctx, a, runNative)
+			receipt, actErr = e.runPreAction(ctx, a)
+			switch {
+			case actErr != nil:
+			case a.Measure != "":
+				pruned, actErr = e.measured(ctx, a, runNative)
+			default:
+				pruned, actErr = e.prune(ctx, a, runNative)
+			}
 		default:
 			actErr = fmt.Errorf("unknown action kind %q", a.Kind)
 		}

@@ -161,7 +161,7 @@ The target's `done` says whether the cancel cut it short. Peers read `canceled`;
 {"type":"tick","id":"t1","autotrim":true}
 ```
 
-One pass of the watch loop, as `regrow tick` runs it: a free-space sample appended to the headroom history, the forecast, the alerts that crossed, and with `autotrim` a prune of the Go build cache when headroom is low. Autotrim is refused until the oplog holds one completed `regrow prune go-build --yes`.
+One pass of the watch loop, as `regrow tick` runs it: a free-space sample appended to the headroom history, the forecast, the alerts that crossed, and with `autotrim`, when headroom is low, one prune: of ended agent sessions' scratch, or else of the Go build cache. Autotrim prunes a rule only once the oplog holds one completed `regrow prune <name> --yes` of it (`agent-scratch`, `go-build`), and is refused while it holds neither.
 
 | Event | Fields |
 |---|---|

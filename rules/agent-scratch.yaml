@@ -1,9 +1,12 @@
 # Scratch of ended agent sessions. Claude Code gives each session a
-# scratch directory, /private/tmp/claude-<uid>/<project>/<session-id>/,
-# and nothing clears it before a reboot; on a machine running many
-# agents it is one of the largest regrowing owners. A session has ended
-# when no running process belongs to it or works inside its scratch,
-# and neither its transcript nor its scratch changed in the last 24h
+# scratch directory, /private/tmp/claude-<uid>/s/<number>/, and a
+# folder for its tasks' output, /private/tmp/claude-<uid>/<project>/
+# <session-id>/ (older releases kept the scratch there too), and
+# nothing clears them before a reboot; on a machine running many agents
+# it is one of the largest regrowing owners. A numbered folder belongs
+# to the sessions whose transcripts name it. A session has ended when
+# no running process belongs to it or works inside its scratch, and
+# neither its transcript nor its scratch changed in the last 24h
 # (tool_agents.go). Sessions that hold a git worktree stay in
 # agent-scratch-kept: the worktree is the git-worktrees rule's to
 # remove.
@@ -12,27 +15,33 @@ title: Agent session scratch (ended sessions)
 category: dev-caches
 risk: caution
 tool_query: agent-scratch
-# Liveness is judged again right before each Trash move.
+# Liveness is judged again right before each Trash move or delete.
 pre_action: agent-scratch-recheck
+# `regrow prune agent-scratch` and autotrim: a Trash move frees nothing
+# on the same disk, so while free space is low the scratch of ended
+# sessions is deleted directly, oldest first, until free space is back
+# at its target. min_age is the scan's own 24h window.
+prune:
+  min_age: 24h
 note: Resuming an ended session finds its scratchpad gone. Live sessions, and sessions holding a git worktree, are listed under "Agent session scratch (kept)".
-scans: "Claude Code's session scratch folders, `/private/tmp/claude-<uid>/<project>/<session-id>/`. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`) and its transcripts (`~/.claude*/projects/`)"
+scans: "Claude Code's session scratch folders, `/private/tmp/claude-<uid>/s/<number>/`, and its session folders `/private/tmp/claude-<uid>/<project>/<session-id>/` (task output, and the scratch of older releases). A numbered folder belongs to the sessions whose transcripts name it as their scratch. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`) and its transcripts (`~/.claude*/projects/`)"
 keeps:
   - "a session a running `claude` process is registered for, or was started with (`--resume`, `-r`, `--session-id`)"
   - "a session whose scratch holds the working folder of a running, registered `claude` session, or the program of a running process started by its full path (another process working in the scratch, a dev server say, does not keep it)"
   - "a session whose transcript or scratch changed in the last 24 hours, or since an unregistered `claude` process that a session started began running"
   - "a session whose scratch holds a git worktree, or a repository with a worktree elsewhere"
+  - "a numbered folder no transcript names, and every numbered folder when a transcript written since the oldest of them could not be read"
   - "a session whose transcript or scratch could not be read in full, and every session when a project folder under the scratch root cannot be read"
   - "everything, when regrow cannot tell which sessions are running (`ps` or a registry it cannot read): the rule then shows an error and offers nothing"
   - "Kept sessions are listed, with the reason, under `agent-scratch-kept`."
 regen:
-  story: Not regenerated — scratch is what an agent wrote while it worked; new sessions start with an empty one.
+  story: Not regenerated — scratch is what an agent wrote while it worked; new sessions start with an empty one. A reboot empties it anyway.
   cost: an ended session's intermediate files; nothing for new sessions
 sudo: false
-beta: true
 fixture:
   items:
-    - label: session 11111111 · -Users-dev-proj
-      path: /private/tmp/claude-1000/-Users-dev-proj/11111111-1111-4111-8111-111111111111
+    - label: session 11111111 · -Users-dev-proj · s/123456789012
+      path: /private/tmp/claude-1000/s/123456789012
       bytes: 2000000000
     - label: session 22222222 · -Users-dev-other
       path: /private/tmp/claude-1000/-Users-dev-other/22222222-2222-4222-8222-222222222222
