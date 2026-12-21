@@ -1,7 +1,7 @@
 // Package autopilot runs the headroom loop: a tick samples the disk,
 // records the sample and raises the alerts that crossed, and with
-// autotrim on it prunes a cache under its rule's policy when headroom
-// is low. `regrow prune` runs the same prune by hand.
+// autotrim on it prunes under a rule's policy when headroom is low.
+// `regrow prune` runs the same prune by hand.
 package autopilot
 
 import (
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 	"github.com/lbagic/regrow/internal/executor"
 	"github.com/lbagic/regrow/internal/headroom"
 	"github.com/lbagic/regrow/internal/oplog"
+	"github.com/lbagic/regrow/internal/scanner"
+	"github.com/lbagic/regrow/internal/trash"
 )
 
 // Autopilot is the loop wired to one machine. Every func is a seam:
@@ -37,7 +40,13 @@ type Autopilot struct {
 	// exec when nil.
 	GoEnv     func(context.Context, string) (string, error)
 	RunNative func(context.Context, []string) error
-	Now       func() time.Time
+	// Query runs a rule's tool query (agent-scratch's ended sessions).
+	Query func(context.Context, engine.Rule) ([]engine.Item, error)
+	// PreActions and Removers are the executor's hooks for prune
+	// actions that name them.
+	PreActions map[string]executor.PreAction
+	Removers   map[string]executor.Remover
+	Now        func() time.Time
 	// Self is this process's pid: it and its ancestors never count as
 	// a running build.
 	Self int
@@ -63,9 +72,26 @@ func New(host engine.Host, catalog []engine.Rule) (*Autopilot, error) {
 			return free, err
 		},
 		Processes: headroom.Processes,
-		Now:       time.Now,
-		Self:      os.Getpid(),
-		Volume:    headroom.Volume(),
+		Query: func(ctx context.Context, r engine.Rule) ([]engine.Item, error) {
+			q := scanner.DefaultQueries(host)[r.ToolQuery]
+			if q == nil {
+				return nil, fmt.Errorf("%s has no tool query to plan from", r.ID)
+			}
+			return q(ctx)
+		},
+		PreActions: map[string]executor.PreAction{
+			engine.PreActionAgentScratchRecheck: func(ctx context.Context, a engine.Action) (*trash.Receipt, error) {
+				return nil, scanner.RecheckAgentScratch(ctx, a.Path)
+			},
+		},
+		Removers: map[string]executor.Remover{
+			engine.RemoveAgentScratch: func(ctx context.Context, a engine.Action, checked time.Time) (engine.CacheUsage, error) {
+				return scanner.RemoveAgentScratch(ctx, a.Path, checked)
+			},
+		},
+		Now:    time.Now,
+		Self:   os.Getpid(),
+		Volume: headroom.Volume(),
 	}, nil
 }
 
@@ -197,44 +223,77 @@ func (a *Autopilot) nameTopProcess(ctx context.Context, alerts []headroom.Alert)
 	return alerts
 }
 
-// autotrim reports a shut gate, locked or unreadable, as an error only
-// when headroom is low enough that a prune would have run; otherwise
-// the tick succeeds and says so. A prune that ran and failed is an
-// error too.
+// autotrim tries every rule with a prune policy, in catalog order, and
+// runs the first prune that has something to delete: one prune a tick,
+// so the next tick judges headroom again. A shut gate, locked or
+// unreadable, is an error only when headroom is low enough that a prune
+// would have run and no rule's gate is open. With headroom to spare the
+// tick names a shut gate only while no gate is open: once one rule is
+// on, the menu does not ask about the others. A prune that ran and
+// failed is an error too.
 func (a *Autopilot) autotrim(ctx context.Context, s headroom.Sample, days float64, forecast bool) (*headroom.PruneResult, error) {
-	var rule *engine.Rule
-	for i := range a.Catalog {
-		if a.Catalog[i].Prune != nil {
-			rule = &a.Catalog[i]
-			break
+	var rules []engine.Rule
+	for _, r := range a.Catalog {
+		if r.Prune != nil {
+			rules = append(rules, r)
 		}
 	}
-	if rule == nil {
+	if len(rules) == 0 {
 		return nil, nil
 	}
 	target, low := Target(s, days, forecast)
-	gate := a.Gate(*rule)
+	gates := make([]error, len(rules))
+	for i, r := range rules {
+		gates[i] = a.Gate(r)
+	}
 	if !low {
-		switch {
-		case gate == nil:
+		if slices.Contains(gates, nil) {
 			return nil, nil
-		case errors.Is(gate, ErrAutotrimLocked):
-			return &headroom.PruneResult{RuleID: rule.ID, Skipped: gate.Error()}, nil
-		default:
-			return &headroom.PruneResult{RuleID: rule.ID, Skipped: fmt.Sprintf("the oplog cannot be read, so autotrim would refuse: %v", gate)}, nil
 		}
+		for i, gate := range gates {
+			switch {
+			case errors.Is(gate, ErrAutotrimLocked):
+				return &headroom.PruneResult{RuleID: rules[i].ID, Skipped: gate.Error()}, nil
+			default:
+				return &headroom.PruneResult{RuleID: rules[i].ID, Skipped: fmt.Sprintf("the oplog cannot be read, so autotrim would refuse: %v", gate)}, nil
+			}
+		}
+		return nil, nil
 	}
-	if gate != nil {
-		return nil, gate
+	var skipped []headroom.PruneResult
+	var shut error
+	for i, r := range rules {
+		if gates[i] != nil {
+			if shut == nil {
+				shut = gates[i]
+			}
+			continue
+		}
+		res, err := a.prune(ctx, r, s.Free, target, true)
+		if err != nil && res.Run == "" {
+			return nil, err
+		}
+		if res.Run == "" {
+			skipped = append(skipped, res)
+			continue
+		}
+		if err == nil && res.Error != "" {
+			err = fmt.Errorf("prune %s failed: %s", r.ID, res.Error)
+		}
+		return &res, err
 	}
-	res, err := a.prune(ctx, *rule, s.Free, target, true)
-	if err != nil && res.Run == "" {
-		return nil, err
+	if len(skipped) == 0 {
+		return nil, shut
 	}
-	if err == nil && res.Error != "" {
-		err = fmt.Errorf("prune %s failed: %s", rule.ID, res.Error)
+	res := skipped[0]
+	if len(skipped) > 1 {
+		reasons := make([]string, len(skipped))
+		for i, sk := range skipped {
+			reasons[i] = sk.RuleID + ": " + sk.Skipped
+		}
+		res.Skipped = strings.Join(reasons, "; ")
 	}
-	return &res, err
+	return &res, nil
 }
 
 // Gate reads the oplog and applies the package-level Gate to it.
@@ -275,7 +334,7 @@ func (a *Autopilot) Preview(ctx context.Context, r engine.Rule) (Preview, error)
 }
 
 // Prune runs the rule's prune by hand: no headroom bound, the cache is
-// trimmed down to keep_under.
+// trimmed down to keep_under, and every ended session's scratch goes.
 func (a *Autopilot) Prune(ctx context.Context, r engine.Rule) (headroom.PruneResult, error) {
 	free, err := a.FreeSpace()
 	if err != nil {
@@ -285,7 +344,7 @@ func (a *Autopilot) Prune(ctx context.Context, r engine.Rule) (headroom.PruneRes
 }
 
 func (a *Autopilot) request(free, target int64) engine.PruneRequest {
-	return engine.PruneRequest{Now: a.Now(), Free: free, Target: target, Volume: a.Volume, GoEnv: a.GoEnv}
+	return engine.PruneRequest{Now: a.Now(), Free: free, Target: target, Volume: a.Volume, GoEnv: a.GoEnv, Items: a.Query}
 }
 
 // prune is one single-flight prune: lock, check for builds, plan,
@@ -348,7 +407,7 @@ func (a *Autopilot) prune(ctx context.Context, r engine.Rule, free, target int64
 	// Every Append syncs; nothing is left to lose at close.
 	defer func() { _ = log.Close() }()
 
-	exec := &executor.Executor{Log: log, RunNative: a.RunNative, Now: a.Now, RunID: executor.NewRunID(now)}
+	exec := &executor.Executor{Log: log, RunNative: a.RunNative, Now: a.Now, RunID: executor.NewRunID(now), PreActions: a.PreActions, Removers: a.Removers}
 	out, err := exec.Execute(ctx, plan)
 	if out.Done+out.Failed == 0 {
 		if err == nil {

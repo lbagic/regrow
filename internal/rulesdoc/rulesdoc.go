@@ -342,6 +342,9 @@ func guardKeeps(r engine.Rule) []string {
 
 func pruneText(r engine.Rule) string {
 	pr := r.Prune
+	if r.ID == engine.RuleAgentScratch {
+		return fmt.Sprintf("`regrow prune agent-scratch --yes` deletes the scratch of every session this rule offers, those that ended and went unchanged for %s, directly, since a move to the Trash frees nothing on the same disk. Autotrim, once you turn it on, does the same while free space is low, oldest session first, and stops when free space is back at its target. Each folder is judged again right before it goes. No Trash and no undo.", pr.MinAge)
+	}
 	s := fmt.Sprintf("`regrow prune go-build --yes` deletes entries unused for %s directly, oldest first, an hour of entries at a time, until the cache is down to about %s. Autotrim, once you turn it on, does the same while free space is low, and stops when it is back at its target. No Trash and no undo.", pr.MinAge, size(int64(pr.KeepUnder)))
 	if len(pr.UnlessRunning) > 0 {
 		s += " A running " + orList(pr.UnlessRunning) + " refuses a prune by hand, and puts autotrim off unless builds have kept it waiting for hours and free space is critically low."

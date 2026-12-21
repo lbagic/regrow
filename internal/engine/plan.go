@@ -38,6 +38,10 @@ type Action struct {
 	// Measure names how the executor counts what Command deletes
 	// directly, before and after it runs (Rule.Measure).
 	Measure string `json:"measure,omitempty"`
+	// Remove names the executor's in-process delete that runs in place
+	// of Command, which then only describes it; the delete counts what
+	// it removes itself.
+	Remove string `json:"remove,omitempty"`
 	// Path is the filesystem target for trash actions.
 	Path string `json:"path,omitempty"`
 	// Bytes counts only items that no other action of the plan

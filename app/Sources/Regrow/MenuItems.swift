@@ -38,7 +38,7 @@ enum MenuItems {
             case .autotrim(let on):
                 // Its state is a figure, not a checkmark: a checkmark makes
                 // AppKit indent every item, out of line with the text rows.
-                let title = "Trim the Go build cache when space is low"
+                let title = "Autotrim when space is low"
                 let item = ActionItem(title) { actions.setAutotrim(!on) }
                 item.attributedTitle = paired(title, on ? "on" : "off")
                 return item

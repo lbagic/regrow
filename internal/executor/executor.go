@@ -36,6 +36,10 @@ type Journal interface {
 // trash receipt; a Trash move's own receipt replaces it.
 type PreAction func(ctx context.Context, a engine.Action) (*trash.Receipt, error)
 
+// Remover deletes an action's target in process and counts what it
+// deleted, failed or not.
+type Remover func(ctx context.Context, a engine.Action, checked time.Time) (engine.CacheUsage, error)
+
 // Measure counts what an action's command would delete now: the
 // executor runs it before and after a command that deletes directly
 // and journals the difference.
@@ -56,6 +60,9 @@ type Executor struct {
 	// implementations. An action naming an unregistered one fails
 	// instead of deleting uncounted.
 	Measures map[string]Measure
+	// Removers maps the in-process deletes actions name to their
+	// implementations. checked is when the action's pre-action began.
+	Removers map[string]Remover
 	// RunNative executes a native steward command. Nil means real
 	// exec with inherited stdio (sudo can prompt, docker can stream).
 	RunNative func(ctx context.Context, argv []string) error
@@ -174,7 +181,13 @@ func (e *Executor) Execute(ctx context.Context, plan engine.Plan) (Result, error
 				actErr = runNative(ctx, a.Command)
 			}
 		case engine.ActionPrune:
-			pruned, actErr = e.prune(ctx, a, runNative)
+			if a.Remove != "" {
+				pruned, actErr = e.remove(ctx, a, now)
+				break
+			}
+			if receipt, actErr = e.runPreAction(ctx, a); actErr == nil {
+				pruned, actErr = e.prune(ctx, a, runNative)
+			}
 		default:
 			actErr = fmt.Errorf("unknown action kind %q", a.Kind)
 		}
@@ -255,6 +268,21 @@ func (e *Executor) prune(ctx context.Context, a engine.Action, runNative func(co
 	return measuredRun(ctx, a.Command, "the cache", "pruning", func(ctx context.Context) (engine.CacheUsage, error) {
 		return engine.MeasureCache(ctx, a.Path)
 	}, runNative)
+}
+
+// remove runs the action's pre-action, then its in-process delete,
+// telling the delete when the pre-action began.
+func (e *Executor) remove(ctx context.Context, a engine.Action, now func() time.Time) (*oplog.Pruned, error) {
+	r := e.Removers[a.Remove]
+	if r == nil {
+		return nil, fmt.Errorf("delete %q is not registered, refusing to run %s", a.Remove, a.RuleID)
+	}
+	checked := now()
+	if _, err := e.runPreAction(ctx, a); err != nil {
+		return nil, err
+	}
+	u, err := r(ctx, a, checked)
+	return &oplog.Pruned{Files: u.Files, Bytes: u.Bytes}, err
 }
 
 // measured runs a native command that deletes directly and counts what

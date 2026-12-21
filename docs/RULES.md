@@ -2,7 +2,7 @@
 
 # What regrow scans
 
-regrow's catalog holds 88 rules: 44 safe, 30 caution and 14 surface-only. 49 of them are beta, and a scan includes them only with `--beta-rules`. Every entry below is written from the rule's file in [`rules/`](../rules), the catalog `regrow rules --beta-rules` lists. Paths are the macOS ones; the rules also carry Linux paths, for a Linux build that has not shipped. [SCAN.md](SCAN.md) says what a scan reads, which programs it runs, and what regrow writes.
+regrow's catalog holds 88 rules: 44 safe, 30 caution and 14 surface-only. 47 of them are beta, and a scan includes them only with `--beta-rules`. Every entry below is written from the rule's file in [`rules/`](../rules), the catalog `regrow rules --beta-rules` lists. Paths are the macOS ones; the rules also carry Linux paths, for a Linux build that has not shipped. [SCAN.md](SCAN.md) says what a scan reads, which programs it runs, and what regrow writes.
 
 How to read an entry:
 
@@ -155,8 +155,8 @@ Package caches, build caches and build output of developer tools, and what codin
 
 | Rule | Risk | Removed by |
 |---|---|---|
-| [Agent session scratch (ended sessions)](#agent-scratch) | caution, beta | Trash |
-| [Agent session scratch (kept)](#agent-scratch-kept) | surface-only, beta | never |
+| [Agent session scratch (ended sessions)](#agent-scratch) | caution | Trash |
+| [Agent session scratch (kept)](#agent-scratch-kept) | surface-only | never |
 | [Homebrew cache + old versions](#brew-cache) | safe | `brew cleanup -s --prune=all` |
 | [Build output in idle projects](#build-output) | caution, beta | Trash |
 | [bun's package cache](#bun-cache) | safe, beta | Trash |
@@ -184,24 +184,27 @@ Package caches, build caches and build output of developer tools, and what codin
 
 ### agent-scratch
 
-**Agent session scratch (ended sessions)** · caution · beta · [`rules/agent-scratch.yaml`](../rules/agent-scratch.yaml)
+**Agent session scratch (ended sessions)** · caution · [`rules/agent-scratch.yaml`](../rules/agent-scratch.yaml)
 
-- **Looks at:** Claude Code's session scratch folders, `/private/tmp/claude-<uid>/<project>/<session-id>/`. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`) and its transcripts (`~/.claude*/projects/`).
+- **Looks at:** Claude Code's session scratch folders, `/private/tmp/claude-<uid>/s/<number>/`, and its session folders `/private/tmp/claude-<uid>/<project>/<session-id>/` (task output, and the scratch of older releases). A numbered folder belongs to the sessions whose transcripts name it as their scratch. Which sessions have ended comes from `ps` (your processes, and `CLAUDE_CONFIG_DIR` and `HOME` from the environment of each running `claude`), Claude Code's session registries (`<config>/sessions/`), the working folders of your processes (`lsof`) and its transcripts (`~/.claude*/projects/`).
 - **Removed by:** a move to the Trash, one per item; `regrow undo` puts it back. Right before each removal, regrow judges the session again, and leaves the folder in place if the session is kept now or regrow cannot tell.
 - **Keeps:**
   - A session a running `claude` process is registered for, or was started with (`--resume`, `-r`, `--session-id`).
-  - A session whose scratch holds the working folder of a running, registered `claude` session, or the program of a running process started by its full path (another process working in the scratch, a dev server say, does not keep it).
+  - A session whose scratch holds the working folder of any of your running processes (`lsof`), or the program of a running process started by its full path.
   - A session whose transcript or scratch changed in the last 24 hours, or since an unregistered `claude` process that a session started began running.
   - A session whose scratch holds a git worktree, or a repository with a worktree elsewhere.
+  - A session whose scratch holds a mounted volume, and every session when the mounted volumes cannot be listed.
+  - A numbered folder no transcript names, and every numbered folder when a transcript written since the oldest of them could not be read.
   - A session whose transcript or scratch could not be read in full, and every session when a project folder under the scratch root cannot be read.
-  - Everything, when regrow cannot tell which sessions are running (`ps` or a registry it cannot read): the rule then shows an error and offers nothing.
+  - Everything, when regrow cannot tell which sessions are running (`ps`, `lsof` or a registry it cannot read): the rule then shows an error and offers nothing.
   - Kept sessions are listed, with the reason, under `agent-scratch-kept`.
-- **Comes back:** Not regenerated — scratch is what an agent wrote while it worked; new sessions start with an empty one. Cost: an ended session's intermediate files; nothing for new sessions.
+- **Comes back:** Not regenerated — scratch is what an agent wrote while it worked; new sessions start with an empty one. A reboot empties it anyway. Cost: an ended session's intermediate files; nothing for new sessions.
+- **Prune:** `regrow prune agent-scratch --yes` deletes the scratch of every session this rule offers, those that ended and went unchanged for 24h, directly, since a move to the Trash frees nothing on the same disk. Autotrim, once you turn it on, does the same while free space is low, oldest session first, and stops when free space is back at its target. Each folder is judged again right before it goes. No Trash and no undo.
 - **Note:** Resuming an ended session finds its scratchpad gone. Live sessions, and sessions holding a git worktree, are listed under "Agent session scratch (kept)".
 
 ### agent-scratch-kept
 
-**Agent session scratch (kept)** · surface-only · beta · [`rules/agent-scratch-kept.yaml`](../rules/agent-scratch-kept.yaml)
+**Agent session scratch (kept)** · surface-only · [`rules/agent-scratch-kept.yaml`](../rules/agent-scratch-kept.yaml)
 
 - **Looks at:** the sessions `agent-scratch` reads, in the same pass; each row says why it is kept.
 - **Removed by:** never: surface-only.

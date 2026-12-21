@@ -388,7 +388,7 @@ func TestValidatePruneBlock(t *testing.T) {
 		mutate  func(*Rule)
 		wantErr string
 	}{
-		{"another rule", func(r *Rule) { r.ID = "npm-cache" }, "implemented for go-build-cache only"},
+		{"another rule", func(r *Rule) { r.ID = "npm-cache" }, "implemented for go-build-cache and agent-scratch only"},
 		{"not safe", func(r *Rule) { r.Risk = RiskCaution }, "requires risk safe"},
 		{"min_age under an hour", func(r *Rule) { r.Prune.MinAge = Duration(30 * time.Minute) }, "min_age must be at least 1h"},
 		{"keep_under missing", func(r *Rule) { r.Prune.KeepUnder = 0 }, "keep_under must be a positive size"},
@@ -403,25 +403,35 @@ func TestValidatePruneBlock(t *testing.T) {
 	}
 }
 
-func TestEmbeddedGoBuildRuleCarriesThePolicy(t *testing.T) {
+func TestEmbeddedRulesCarryThePolicy(t *testing.T) {
 	catalog, err := LoadEmbedded()
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := map[string]*Prune{
+		RuleGoBuildCache: {MinAge: Duration(24 * time.Hour), KeepUnder: 15 << 30, UnlessRunning: []string{"go", "compile", "link"}},
+		RuleAgentScratch: {MinAge: Duration(AgentScratchWindow)},
+	}
+	found := 0
 	for _, r := range catalog {
-		if r.ID != RuleGoBuildCache {
+		w, ok := want[r.ID]
+		if !ok {
 			if r.Prune != nil {
 				t.Errorf("%s carries a prune block", r.ID)
 			}
 			continue
 		}
-		want := &Prune{MinAge: Duration(24 * time.Hour), KeepUnder: 15 << 30, UnlessRunning: []string{"go", "compile", "link"}}
-		if !reflect.DeepEqual(r.Prune, want) {
-			t.Errorf("go-build-cache prune = %+v, want %+v", r.Prune, want)
+		found++
+		if !reflect.DeepEqual(r.Prune, w) {
+			t.Errorf("%s prune = %+v, want %+v", r.ID, r.Prune, w)
 		}
-		return
+		if r.Beta {
+			t.Errorf("%s is beta: autotrim would prune a rule no default scan shows", r.ID)
+		}
 	}
-	t.Fatal("no go-build-cache rule in the embedded catalog")
+	if found != len(want) {
+		t.Fatalf("found %d of the %d rules with a prune policy", found, len(want))
+	}
 }
 
 func TestGlobEscape(t *testing.T) {
@@ -440,7 +450,9 @@ func TestGlobEscape(t *testing.T) {
 	}
 }
 
-func TestPruneRuleBytesFreeNowInTheLedger(t *testing.T) {
+// The ledger counts a rule by what clean does with it; a prune policy,
+// which only autotrim and `regrow prune` run, does not move its bytes.
+func TestPruneRuleBytesFollowTheirCleanAction(t *testing.T) {
 	withCommand := pruneRule()
 	pruneOnly := pruneRule()
 	pruneOnly.ID, pruneOnly.NativeCommand = "prune-only", nil
@@ -448,8 +460,8 @@ func TestPruneRuleBytesFreeNowInTheLedger(t *testing.T) {
 		{Rule: withCommand, Items: []Item{{Path: "/u/a", Bytes: 3}}},
 		{Rule: pruneOnly, Items: []Item{{Path: "/u/b", Bytes: 4}}},
 	})
-	if led.Totals.FreesNow != 7 || led.Totals.AfterTrash != 0 {
-		t.Errorf("a rule with a prune policy frees now, got %+v", led.Totals)
+	if led.Totals.FreesNow != 3 || led.Totals.AfterTrash != 4 {
+		t.Errorf("want the steward command's bytes free now and the Trash move's after the Trash, got %+v", led.Totals)
 	}
 }
 
@@ -530,4 +542,80 @@ func TestPruneCommandSurvivesAConcurrentCacheClean(t *testing.T) {
 		}
 	}
 	t.Skip("find finished before any shard vanished in 5 attempts; the race was not exercised")
+}
+
+func TestValidateScratchPruneBlock(t *testing.T) {
+	scratch := func() Rule {
+		return Rule{
+			ID: RuleAgentScratch, Title: "Agent session scratch", Category: "dev-caches", Risk: RiskCaution,
+			ToolQuery: RuleAgentScratch, PreAction: PreActionAgentScratchRecheck,
+			Regen: Regen{Story: "s", Cost: "c"},
+			Prune: &Prune{MinAge: Duration(AgentScratchWindow)},
+		}
+	}
+	if err := scratch().Validate(); err != nil {
+		t.Fatalf("valid scratch prune rejected: %v", err)
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*Rule)
+		wantErr string
+	}{
+		{"another window", func(r *Rule) { r.Prune.MinAge = Duration(48 * time.Hour) }, "min_age must be 24h"},
+		{"keep_under", func(r *Rule) { r.Prune.KeepUnder = 1 << 30 }, "do not apply"},
+		{"unless_running", func(r *Rule) { r.Prune.UnlessRunning = []string{"claude"} }, "do not apply"},
+		{"no recheck", func(r *Rule) { r.PreAction = "" }, "needs tool_query agent-scratch and pre_action agent-scratch-recheck"},
+		{"safe", func(r *Rule) { r.Risk = RiskSafe }, "requires risk caution"},
+	}
+	for _, tt := range tests {
+		r := scratch()
+		tt.mutate(&r)
+		if err := r.Validate(); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			t.Errorf("%s: err = %v, want it to contain %q", tt.name, err, tt.wantErr)
+		}
+	}
+}
+
+func TestScratchPlanRefusesWithoutAScanAndGuardsPaths(t *testing.T) {
+	r := Rule{ID: RuleAgentScratch, PreAction: PreActionAgentScratchRecheck, Prune: &Prune{MinAge: Duration(AgentScratchWindow)}}
+	plan, _, err := PrunePlan(context.Background(), Host{Home: "/Users/dev"}, r, PruneRequest{Free: 1, Target: 2})
+	if err != nil || len(plan.Actions) != 0 || len(plan.Skipped) != 1 || !strings.Contains(plan.Skipped[0].Reason, "no scan") {
+		t.Errorf("no Items: plan %+v, err %v", plan, err)
+	}
+	items := func(context.Context, Rule) ([]Item, error) {
+		return []Item{
+			{Path: "/Users/dev", Bytes: 10, LastUsed: time.Unix(1, 0)},
+			{Path: "/private/tmp/claude-1000/s/1", Bytes: 10, LastUsed: time.Unix(2, 0), Partial: true},
+			{Path: "/private/tmp/claude-1000/s/2", Bytes: 10, LastUsed: time.Unix(3, 0)},
+		}, nil
+	}
+	plan, survey, err := PrunePlan(context.Background(), Host{Home: "/Users/dev"}, r, PruneRequest{Free: 1, Target: 100, Items: items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Actions) != 1 || plan.Actions[0].Path != "/private/tmp/claude-1000/s/2" || len(plan.Skipped) != 1 || survey.CacheFiles != 3 {
+		t.Errorf("plan %+v, survey %+v: want $HOME refused by the guard, the partial item left out", plan, survey)
+	}
+}
+
+// A scan counts agent-scratch where its clean puts it: in the Trash.
+// Its prune frees space at once, but only autotrim and `regrow prune`
+// run that.
+func TestAgentScratchBucketIsItsCleanAction(t *testing.T) {
+	catalog, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range catalog {
+		switch r.ID {
+		case RuleAgentScratch:
+			if got := Bucket(r); got != BucketAfterTrash {
+				t.Errorf("agent-scratch bucket = %s, want %s", got, BucketAfterTrash)
+			}
+		case RuleGoBuildCache:
+			if got := Bucket(r); got != BucketFreesNow {
+				t.Errorf("go-build-cache bucket = %s, want %s", got, BucketFreesNow)
+			}
+		}
+	}
 }

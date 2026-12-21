@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -498,6 +499,66 @@ func TestExecuteSkipsTrashMovesAfterFailedEmpty(t *testing.T) {
 	for _, en := range log.entries {
 		if en.RuleID == "npm-cache" {
 			t.Fatalf("a skipped action must not be journaled: %+v", en)
+		}
+	}
+}
+
+// A scratch prune runs its recheck, then its in-process delete, told
+// when the recheck began; nothing runs a command. A refused recheck
+// deletes nothing, and an unregistered delete fails.
+func TestExecuteScratchPruneRechecksThenRemoves(t *testing.T) {
+	const path = "/private/tmp/claude-1000/s/123456789012"
+	plan := engine.Plan{Actions: []engine.Action{{
+		RuleID: engine.RuleAgentScratch, ItemKey: path, Kind: engine.ActionPrune, Path: path, Bytes: 500,
+		Command: engine.ScratchCommand(path), PreAction: engine.PreActionAgentScratchRecheck, Remove: engine.RemoveAgentScratch,
+	}}}
+	for _, tc := range []struct {
+		name       string
+		refuse     bool
+		unregister bool
+		want       []string
+	}{
+		{"ends", false, false, []string{"recheck", "remove"}},
+		{"refused", true, false, []string{"recheck"}},
+		{"no delete registered", false, true, nil},
+	} {
+		var order []string
+		var told time.Time
+		log := &memLog{}
+		e := &Executor{Log: log, Now: fixedNow,
+			PreActions: map[string]PreAction{
+				engine.PreActionAgentScratchRecheck: func(context.Context, engine.Action) (*trash.Receipt, error) {
+					order = append(order, "recheck")
+					if tc.refuse {
+						return nil, errors.New("session is kept now: running")
+					}
+					return nil, nil
+				},
+			},
+			Removers: map[string]Remover{
+				engine.RemoveAgentScratch: func(_ context.Context, a engine.Action, checked time.Time) (engine.CacheUsage, error) {
+					order = append(order, "remove")
+					told = checked
+					return engine.CacheUsage{Files: 3, Bytes: 500}, nil
+				},
+			},
+			RunNative: func(context.Context, []string) error { t.Fatal("a scratch prune runs no command"); return nil },
+		}
+		if tc.unregister {
+			e.Removers = nil
+		}
+		res, err := e.Execute(context.Background(), plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(order, tc.want) {
+			t.Errorf("%s: order %v, want %v", tc.name, order, tc.want)
+		}
+		if tc.name == "ends" && (res.Done != 1 || res.Pruned.Bytes != 500 || !told.Equal(fixedNow())) {
+			t.Errorf("%s: result %+v, told %v: want the folder deleted, counted, and the recheck's start passed on", tc.name, res, told)
+		}
+		if tc.name != "ends" && (res.Failed != 1 || log.entries[1].Event != oplog.EventFail) {
+			t.Errorf("%s: want the action failed: %+v", tc.name, res)
 		}
 	}
 }

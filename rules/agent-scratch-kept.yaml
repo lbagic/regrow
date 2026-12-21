@@ -16,11 +16,10 @@ regen:
   story: n/a — regrow never deletes these; end the session, or remove the worktree it holds, and rescan.
   cost: n/a
 sudo: false
-beta: true
 fixture:
   items:
-    - label: session 33333333 · -Users-dev-proj — running
-      path: /private/tmp/claude-1000/-Users-dev-proj/33333333-3333-4333-8333-333333333333
+    - label: session 33333333 · -Users-dev-proj · s/210987654321 — running
+      path: /private/tmp/claude-1000/s/210987654321
       bytes: 500000000
     - label: session 44444444 · -Users-dev-proj — holds git worktree scratchpad/wt; remove the worktree first
       path: /private/tmp/claude-1000/-Users-dev-proj/44444444-4444-4444-8444-444444444444

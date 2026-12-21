@@ -49,12 +49,15 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 	return json.Marshal(d.String())
 }
 
-// Prune is the policy a cache is trimmed under: delete entries not
-// used for MinAge, oldest first, until the cache is down to about
-// KeepUnder. Entries go an hour of mtimes at a time, so the last hour
-// taken can carry the cache below KeepUnder. A prune deletes directly, with no Trash and no steward
-// command, so it exists only for tool-owned caches that regenerate
-// (ARCHITECTURE.md invariants 1, 2 and 4 name the exception).
+// Prune is the policy a rule is trimmed under while free space is low.
+// For the Go build cache: delete entries not used for MinAge, oldest
+// first, until the cache is down to about KeepUnder; entries go an hour
+// of mtimes at a time, so the last hour taken can carry the cache below
+// KeepUnder. For agent-scratch: delete the scratch of ended sessions,
+// oldest first, until free space is back at the target; MinAge is the
+// scan's own window, which judges a session ended. A prune deletes
+// directly, with no Trash and no steward command (ARCHITECTURE.md
+// invariants 1, 2 and 4 name the exceptions).
 type Prune struct {
 	MinAge    Duration `yaml:"min_age" json:"min_age"`
 	KeepUnder ByteSize `yaml:"keep_under" json:"keep_under"`
@@ -62,19 +65,30 @@ type Prune struct {
 	UnlessRunning []string `yaml:"unless_running" json:"unless_running,omitempty"`
 }
 
-// RuleGoBuildCache is the one rule PrunePlan can locate and verify a
-// cache for.
-const RuleGoBuildCache = "go-build-cache"
+// The rules PrunePlan can plan a prune for.
+const (
+	RuleGoBuildCache = "go-build-cache"
+	RuleAgentScratch = "agent-scratch"
+)
+
+// AgentScratchWindow is how recent a change to a session's transcript
+// or scratch keeps it from being offered or pruned; agent-scratch's
+// prune.min_age must say the same.
+const AgentScratchWindow = 24 * time.Hour
 
 func (r Rule) validatePrune() []string {
 	p := r.Prune
 	if p == nil {
 		return nil
 	}
-	var errs []string
-	if r.ID != RuleGoBuildCache {
-		errs = append(errs, fmt.Sprintf("prune is implemented for %s only", RuleGoBuildCache))
+	switch r.ID {
+	case RuleGoBuildCache:
+	case RuleAgentScratch:
+		return r.validateScratchPrune()
+	default:
+		return []string{fmt.Sprintf("prune is implemented for %s and %s only", RuleGoBuildCache, RuleAgentScratch)}
 	}
+	var errs []string
 	if r.Risk != RiskSafe {
 		errs = append(errs, "prune requires risk safe: it deletes without the Trash")
 	}
@@ -90,6 +104,27 @@ func (r Rule) validatePrune() []string {
 		if strings.TrimSpace(name) == "" {
 			errs = append(errs, "prune.unless_running must not contain empty names")
 		}
+	}
+	return errs
+}
+
+// validateScratchPrune: the scan alone judges which sessions have
+// ended, so the policy carries no knobs of its own, and every folder is
+// judged again right before it is deleted.
+func (r Rule) validateScratchPrune() []string {
+	p := r.Prune
+	var errs []string
+	if time.Duration(p.MinAge) != AgentScratchWindow {
+		errs = append(errs, fmt.Sprintf("prune.min_age must be %s, the window the scan judges a session ended by", Duration(AgentScratchWindow)))
+	}
+	if p.KeepUnder != 0 || len(p.UnlessRunning) > 0 {
+		errs = append(errs, "prune.keep_under and prune.unless_running do not apply to "+RuleAgentScratch)
+	}
+	if r.ToolQuery != RuleAgentScratch || r.PreAction != PreActionAgentScratchRecheck {
+		errs = append(errs, fmt.Sprintf("prune of %s needs tool_query %s and pre_action %s", RuleAgentScratch, RuleAgentScratch, PreActionAgentScratchRecheck))
+	}
+	if r.Risk == RiskSafe {
+		errs = append(errs, "prune of "+RuleAgentScratch+" requires risk caution: its Trash move is never preselected")
 	}
 	return errs
 }
@@ -113,6 +148,9 @@ type PruneRequest struct {
 	Volume string
 	// GoEnv answers `go env <key>`; nil asks the go command on PATH.
 	GoEnv func(ctx context.Context, key string) (string, error)
+	// Items runs the rule's tool query: for agent-scratch, the ended
+	// sessions. Nil refuses a prune that needs it.
+	Items func(ctx context.Context, r Rule) ([]Item, error)
 }
 
 // PruneSurvey is what PrunePlan measured, for the dry-run report.
@@ -124,6 +162,10 @@ type PruneSurvey struct {
 	Cutoff time.Time `json:"cutoff,omitzero"`
 	Files  int       `json:"files"`
 	Bytes  int64     `json:"bytes"`
+	// Folders lists, oldest first, the agent session folders the prune
+	// deletes; Files then counts folders, not files, and CacheFiles and
+	// CacheBytes are every ended session's.
+	Folders []Item `json:"folders,omitempty"`
 }
 
 // goCacheHeader opens the README the go command writes into its build
@@ -172,6 +214,9 @@ func PrunePlan(ctx context.Context, host Host, r Rule, req PruneRequest) (Plan, 
 	}
 	if r.Prune == nil {
 		return skip("the rule has no prune policy")
+	}
+	if r.ID == RuleAgentScratch {
+		return scratchPlan(ctx, host, r, req)
 	}
 	cache, err := goCacheDir(ctx, req.GoEnv)
 	if err != nil {
@@ -229,6 +274,95 @@ func PrunePlan(ctx context.Context, host Host, r Rule, req PruneRequest) (Plan, 
 		Path:    cache,
 		Bytes:   doomed.Bytes,
 	}}}, survey, nil
+}
+
+// RemoveAgentScratch names the executor's in-process delete of a
+// session's scratch folder (scanner.RemoveAgentScratch): it follows no
+// symlink, enters no other volume, and changes the mode only of the
+// folders it empties, through their own handles.
+const RemoveAgentScratch = "agent-scratch"
+
+// ScratchCommand describes the in-process delete for the plan and the
+// journal; nothing runs it.
+func ScratchCommand(path string) []string {
+	return []string{"regrow", "delete", "--no-follow", "--one-volume", path}
+}
+
+// scratchPlan plans one direct delete per ended session, oldest first
+// by its last change (scratch or transcript), until the folders hold
+// target − free. Each action rechecks its session right before it runs.
+// The error is ctx only.
+func scratchPlan(ctx context.Context, host Host, r Rule, req PruneRequest) (Plan, PruneSurvey, error) {
+	var survey PruneSurvey
+	skip := func(format string, args ...any) (Plan, PruneSurvey, error) {
+		return Plan{Skipped: []Skip{{RuleID: r.ID, Reason: fmt.Sprintf(format, args...)}}}, survey, nil
+	}
+	if req.Free >= req.Target {
+		return skip("free space is %s, at or above the %s target", HumanBytes(req.Free), HumanBytes(req.Target))
+	}
+	if req.Items == nil {
+		return skip("no scan of %s was given to plan from", r.ID)
+	}
+	items, err := req.Items(ctx, r)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Plan{}, survey, ctx.Err()
+		}
+		return skip("%v", err)
+	}
+	var ended []Item
+	for _, it := range items {
+		survey.CacheFiles++
+		survey.CacheBytes += it.Bytes
+		if it.Path != "" && !it.Partial {
+			ended = append(ended, it)
+		}
+	}
+	if len(ended) == 0 {
+		return skip("no session has ended and gone unchanged for %s", Duration(AgentScratchWindow))
+	}
+	sort.SliceStable(ended, func(i, j int) bool {
+		if !ended[i].LastUsed.Equal(ended[j].LastUsed) {
+			return ended[i].LastUsed.Before(ended[j].LastUsed)
+		}
+		return ended[i].Path < ended[j].Path
+	})
+	want := req.Target - req.Free
+	var plan Plan
+	for _, it := range ended {
+		if survey.Bytes >= want {
+			break
+		}
+		if err := trash.GuardPath(it.Path, host.Home); err != nil {
+			plan.Skipped = append(plan.Skipped, Skip{RuleID: r.ID, Reason: err.Error()})
+			continue
+		}
+		if req.Volume != "" {
+			same, err := sameVolume(it.Path, req.Volume)
+			if err != nil {
+				plan.Skipped = append(plan.Skipped, Skip{RuleID: r.ID, Reason: err.Error()})
+				continue
+			}
+			if !same {
+				plan.Skipped = append(plan.Skipped, Skip{RuleID: r.ID, Reason: fmt.Sprintf("%s is not on the volume of %s, whose free space was measured", it.Path, req.Volume)})
+				continue
+			}
+		}
+		plan.Actions = append(plan.Actions, Action{
+			RuleID:    r.ID,
+			ItemKey:   it.DeriveKey(host.Home),
+			Kind:      ActionPrune,
+			Command:   ScratchCommand(it.Path),
+			PreAction: r.PreAction,
+			Remove:    RemoveAgentScratch,
+			Path:      it.Path,
+			Bytes:     it.Bytes,
+		})
+		survey.Folders = append(survey.Folders, it)
+		survey.Files++
+		survey.Bytes += it.Bytes
+	}
+	return plan, survey, nil
 }
 
 // PruneCommand deletes the cache entries last used at or before cutoff.
