@@ -4,6 +4,7 @@ package scanner
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
