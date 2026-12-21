@@ -377,8 +377,9 @@ func (a *agentSessions) judge(ctx context.Context, s agentSession, live liveness
 	case merr != nil || mounted != "":
 		reason = mountReason(s.path, mounted, merr)
 	case s.doomed && u.Partial:
-		// Offered with its worktrees unchecked: a delete that stopped
-		// midway can leave folders only the next delete opens.
+		// Offered with its worktrees unchecked, but only to a Trash move
+		// picked by hand: a prune plans no item not fully read, so it
+		// waits for a reboot.
 	case u.Partial:
 		reason = "not fully readable, so git worktrees inside cannot be ruled out"
 	default:
