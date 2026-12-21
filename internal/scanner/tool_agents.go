@@ -376,9 +376,9 @@ func (a *agentSessions) judge(ctx context.Context, s agentSession, live liveness
 		reason = "transcript not fully readable"
 	case merr != nil || mounted != "":
 		reason = mountReason(s.path, mounted, merr)
-	case s.doomed:
-		// Its worktrees were ruled out before it was taken aside, and
-		// the delete reopens what it cannot read.
+	case s.doomed && u.Partial:
+		// Offered with its worktrees unchecked: a delete that stopped
+		// midway can leave folders only the next delete opens.
 	case u.Partial:
 		reason = "not fully readable, so git worktrees inside cannot be ruled out"
 	default:

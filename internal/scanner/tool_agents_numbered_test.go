@@ -877,3 +877,29 @@ func TestRemoveAgentScratchFailedDeleteWaitsADay(t *testing.T) {
 		t.Error("a day later the leftover is not offered again")
 	}
 }
+
+// A leftover can hold a git worktree made in it just before it was
+// taken aside; it is kept, as a session's folder is.
+func TestAgentSessionsKeepALeftoverHoldingAWorktree(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-120 * time.Hour)
+	root, real, _, config := numberedFixture(t, now)
+	left := addLeftover(t, real, config, "100000000050", nidLeft, old, old)
+	repo := filepath.Join(filepath.Dir(filepath.Dir(real)), "repo", ".git", "worktrees", "wt")
+	if _, err := os.Stat(repo); err != nil {
+		t.Fatal(err)
+	}
+	writeText(t, filepath.Join(left, "scratchpad", "wt", ".git"), "gitdir: "+repo+"\n")
+	ageTree(t, left, old)
+	a := &agentSessions{Root: root, Live: numberedLive(real, config), Now: func() time.Time { return now }, w: testWalker()}
+	ended, err := a.Ended(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(ended, func(it engine.Item) bool { return it.Path == left }) {
+		t.Error("a leftover holding a worktree is offered")
+	}
+	if err := a.recheck(context.Background(), left); err == nil || !strings.Contains(err.Error(), "holds git worktree scratchpad/wt") {
+		t.Errorf("recheck = %v, want the worktree to keep the leftover", err)
+	}
+}
